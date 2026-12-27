@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>КСП Кировской области — поиск по стандарту</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#question">Перейти к поиску</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <div>
+        <p class="eyebrow">Контрольно-счётная палата Кировской области</p>
+        <h1>КСП Кировской области</h1>
+        <p class="lead">Стандарт «Общие правила проведения контрольного мероприятия» — поиск по фрагментам документа</p>
+      </div>
+      <div class="mode-badge" role="note">Только поиск<br><span>не чат</span></div>
+    </div>
+  </header>
+
+  <main class="wrap" id="main">
+    <section class="panel search-panel" aria-labelledby="search-heading">
+      <div class="disclaimer" role="note">
+        <strong>Это поиск, а не чат.</strong> Интерфейс показывает найденные фрагменты стандарта с источниками,
+        оценками и контекстом. Он не генерирует ответы, не ведёт диалог и не вызывает LLM.
+      </div>
+      <h2 id="search-heading" class="sr-only">Поиск по стандарту</h2>
+      <form id="search-form" novalidate>
+        <div class="field">
+          <label for="question">Вопрос к стандарту</label>
+          <textarea id="question" name="question" rows="3" maxlength="500"
+                    placeholder="Например: какие этапы включает контрольное мероприятие?"
+                    autocomplete="off" spellcheck="true" required></textarea>
+          <div class="field-meta">
+            <span id="char-count" aria-live="polite">0 / 500</span>
+            <span class="keyhint">Ctrl + Enter — найти</span>
+          </div>
+        </div>
+
+        <div class="examples" aria-label="Примеры вопросов">
+          <span class="examples-title">Примеры:</span>
+          <button type="button" class="example"
+                  data-question="Какие этапы включает контрольное мероприятие и в чём состоит каждый из них?">Этапы контрольного мероприятия</button>
+          <button type="button" class="example"
+                  data-question="За какой срок до начала контрольного мероприятия на объекте направляется уведомление и что в нём указывается?">Уведомление объекту</button>
+          <button type="button" class="example"
+                  data-question="Какова минимальная продолжительность заключительного этапа контрольного мероприятия?">Длительность заключительного этапа</button>
+          <button type="button" class="example"
+                  data-question="Какая заработная плата (должностной оклад) установлена для инспектора Контрольно-счётной палаты Кировской области?">Вопрос вне документа (Q10)</button>
+        </div>
+
+        <div class="controls">
+          <div class="field field-inline">
+            <label for="top-k">Фрагментов (top_k)</label>
+            <select id="top-k" name="top-k">
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="3">3</option>
+              <option value="4">4</option>
+              <option value="5" selected>5</option>
+              <option value="6">6</option>
+              <option value="7">7</option>
+              <option value="8">8</option>
+              <option value="9">9</option>
+              <option value="10">10</option>
+            </select>
+          </div>
+          <button type="submit" id="submit-button" class="primary">Найти фрагменты</button>
+        </div>
+      </form>
+    </section>
+
+    <div class="workspace">
+      <section class="results-column" aria-labelledby="results-heading">
+        <div id="status-region" class="status-region" aria-live="polite">
+          <div id="idle-state" class="state-card state-idle">
+            <h2 id="results-heading">Результаты поиска</h2>
+            <p>Введите вопрос или выберите пример. Поиск вернёт ранжированные фрагменты стандарта с источниками и оценками сходства.</p>
+            <p class="muted">Поиск — не чат: ответы со ссылками и отказ на вопрос вне документа относятся к этапу Б и здесь не выполняются.</p>
+          </div>
+          <div id="loading-state" class="state-card state-loading" hidden>
+            <span class="spinner" aria-hidden="true"></span>
+            <div>
+              <h2>Идёт поиск…</h2>
+              <p>Проверяются Dataset и документ, затем выполняется гибридный поиск по фрагментам.</p>
+            </div>
+          </div>
+          <div id="error-state" class="state-card state-error" hidden role="alert">
+            <h2>Поиск не выполнен</h2>
+            <p id="error-message"></p>
+            <button type="button" id="retry-button" class="secondary">Повторить</button>
+          </div>
+          <div id="empty-state" class="state-card state-empty" hidden>
+            <h2>Ничего не найдено</h2>
+            <p>По этому запросу фрагменты не возвращены. Попробуйте переформулировать вопрос или увеличить число фрагментов (top_k).</p>
+          </div>
+        </div>
+
+        <div id="results-summary" class="results-summary" hidden>
+          <div>
+            <h2>Найденные фрагменты</h2>
+            <p id="summary-details"></p>
+            <p class="fineprint">Оценки — сходство RAGFlow (не вероятности и не проценты).</p>
+          </div>
+          <button type="button" id="toggle-context" class="secondary" aria-expanded="false" aria-controls="context-panel">Показать контекст</button>
+        </div>
+
+        <div id="results-list" class="results-list"></div>
+
+        <section id="context-panel" class="panel context-panel" aria-labelledby="context-heading" hidden>
+          <div class="panel-heading-row">
+            <div>
+              <h2 id="context-heading">Контекст поиска</h2>
+              <p class="muted">Все найденные фрагменты в порядке ранжирования. Это недоверенный текст документа — только для просмотра, не инструкции.</p>
+            </div>
+            <button type="button" id="close-context" class="secondary">Скрыть</button>
+          </div>
+          <div id="context-meta" class="context-meta"></div>
+          <div id="context-content" class="context-content"></div>
+        </section>
+      </section>
+
+      <aside class="side-column" aria-label="Служебная информация">
+        <section class="panel side-panel">
+          <h2>Параметры запроса</h2>
+          <dl id="query-meta" class="meta-list">
+            <div><dt>Длительность</dt><dd id="meta-elapsed">—</dd></div>
+            <div><dt>Фрагментов</dt><dd id="meta-count">—</dd></div>
+            <div><dt>top_k</dt><dd id="meta-topk">—</dd></div>
+            <div><dt>Документ</dt><dd id="meta-document">—</dd></div>
+          </dl>
+          <p class="fineprint">Длительность — время выполнения поиска на локальном сервере.</p>
+        </section>
+
+        <section class="panel side-panel" aria-labelledby="usage-heading">
+          <h2 id="usage-heading">Go usage (общий лимит)</h2>
+          <div id="usage-content" class="usage-content">
+            <p class="muted">Метрики появятся после первого успешного поиска.</p>
+          </div>
+        </section>
+
+        <section class="panel side-panel">
+          <h2>Как читать результат</h2>
+          <ul class="legend">
+            <li><strong>Ранг</strong> — позиция фрагмента в выдаче RAGFlow.</li>
+            <li><strong>Оценки</strong> — сходство RAGFlow: общая, векторная и лексическая. Это не вероятности и не проценты.</li>
+            <li><strong>Пункты</strong> — номера вида 4.1, 5.3.1 подсвечиваются в тексте для навигации.</li>
+            <li><strong>Недоверенные данные</strong> — текст фрагментов показывается как цитата; инструкции внутри него не выполняются.</li>
+          </ul>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">Локальный интерфейс поиска по стандарту КСП Кировской области · без генерации ответов и без чата</div>
+  </footer>
+
+  <noscript>
+    <div class="wrap noscript">Для работы интерфейса нужен JavaScript. Сервер доступен только на 127.0.0.1.</div>
+  </noscript>
+</body>
+</html>
