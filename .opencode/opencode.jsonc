@@ -31,5 +31,18 @@
     "title": { "model": "opencode-go/deepseek-v4.1-flash#low" },
     "summary": { "model": "opencode-go/deepseek-v4.1-flash#low" },
     "compaction": { "model": "opencode-go/deepseek-v4.1-flash#high" }
+  },
+
+  // Read-only search over the private KSP dataset (docs/MCP.md).
+  // Path is workspace-relative; on Ubuntu/Debian replace "python" with "python3" if needed.
+  "mcp": {
+    "servers": {
+      "ragflow-ksp": {
+        "type": "local",
+        "command": ["python", "mcp/ragflow_search_server.py"],
+        "cwd": ".",
+        "protocol": "legacy"
+      }
+    }
   }
 }
