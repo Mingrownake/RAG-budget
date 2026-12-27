@@ -21,8 +21,9 @@ import ragflow_common as common  # noqa: E402
 RAG_SECRET = "ragflow-secret-for-v2-test"
 GO_SECRET = "go-secret-for-v2-test"
 CONFIG = common.Config("http://127.0.0.1", RAG_SECRET, GO_SECRET)
-SCRATCH = "/tmp/opencode-scratch-test"
+LOCATION = "/srv/opencode-agent"
 MODEL = {"id": "deepseek-v4.1-flash", "providerID": "opencode-go"}
+MODEL_RESPONSE = {"id": "deepseek-v4.1-flash", "providerID": "opencode-go", "variant": "default"}
 DENY = {"action": "*", "resource": "*", "effect": "deny"}
 FALLTHROUGH = object()
 
@@ -67,9 +68,9 @@ def valid_answer_json():
 class MockV2Transport:
     """Canned OpenCode V2 HTTP responses shaped by the official OpenAPI schemas."""
 
-    def __init__(self, assistant_text="{}", scratch=SCRATCH):
+    def __init__(self, assistant_text="{}", location=LOCATION):
         self.assistant_text = assistant_text
-        self.scratch = scratch
+        self.location = location
         self.calls = []
         self.hooks = {}
         self.sessions = {}
@@ -83,8 +84,6 @@ class MockV2Transport:
 
     @staticmethod
     def _operation(method, path):
-        if method == "POST" and path == "/api/experimental/location/scratch":
-            return "scratch", None
         if method == "POST" and path == "/api/session":
             return "create", None
         parts = [part for part in path.split("/") if part]
@@ -105,14 +104,17 @@ class MockV2Transport:
 
     def session_data(self, sid, body):
         location = (body or {}).get("location") if isinstance(body, dict) else {}
+        model = (body or {}).get("model") if isinstance(body, dict) else None
+        if isinstance(model, dict):
+            model = {**model, "variant": "default"}
         return {
             "id": sid,
-            "projectID": "prj_test_scratch",
+            "projectID": "prj_test_location",
             "cost": 0,
             "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
             "time": {"created": 1, "updated": 1},
-            "location": {"directory": (location or {}).get("directory", self.scratch)},
-            "model": (body or {}).get("model") if isinstance(body, dict) else None,
+            "location": {"directory": (location or {}).get("directory", self.location)},
+            "model": model,
             "permissions": (body or {}).get("permissions") if isinstance(body, dict) else None,
         }
 
@@ -133,7 +135,7 @@ class MockV2Transport:
             "time": {"created": 2, "completed": 3},
             "type": "assistant",
             "agent": "build",
-            "model": dict(MODEL),
+            "model": dict(MODEL_RESPONSE),
             "content": [{"type": "text", "text": self.assistant_text}],
             "finish": "stop",
         }
@@ -163,8 +165,6 @@ class MockV2Transport:
             result = hook(self, info)
             if result is not FALLTHROUGH:
                 return result
-        if op == "scratch":
-            return self.encode(200, {"directory": self.scratch})
         if op == "create":
             self._counter += 1
             new_sid = f"ses_test_{self._counter}"
@@ -197,28 +197,27 @@ MESSAGES = [
 class ContractTests(unittest.TestCase):
     def test_protocol_and_exact_official_request_sequence(self):
         transport = MockV2Transport(assistant_text='{"ok": true}')
-        provider = v2.OpenCodeV2GenerationProvider(transport, base_url="http://127.0.0.1:4096")
+        provider = v2.OpenCodeV2GenerationProvider(
+            transport, location_directory=LOCATION, base_url="http://127.0.0.1:4096"
+        )
         self.assertIsInstance(provider, engine.GenerationProvider)
         self.assertEqual(provider.name, "opencode-v2-local")
 
         result = provider.generate(MESSAGES, timeout=12.0)
         self.assertEqual(result, '{"ok": true}')
         self.assertEqual([call["op"] for call in transport.calls],
-                         ["scratch", "create", "prompt", "wait", "messages", "delete"])
+                         ["create", "prompt", "wait", "messages", "delete"])
 
-        scratch, create, prompt, wait, messages, delete = transport.calls
-        self.assertEqual(scratch["method"], "POST")
-        self.assertEqual(scratch["url"], "http://127.0.0.1:4096/api/experimental/location/scratch")
-        self.assertEqual(scratch["headers"], {"Accept": "application/json"})
-        self.assertIsNone(scratch["body"])
-        for call in (scratch, create, prompt, wait, messages, delete):
+        create, prompt, wait, messages, delete = transport.calls
+        for call in transport.calls:
             self.assertGreater(call["timeout"], 0)
             self.assertLessEqual(call["timeout"], 12.0)
+            self.assertNotIn("/api/experimental/location/scratch", call["url"])
 
         self.assertEqual(create["url"], "http://127.0.0.1:4096/api/session")
         self.assertEqual(create["body"], {
             "model": MODEL,
-            "location": {"directory": SCRATCH},
+            "location": {"directory": LOCATION},
             "permissions": [DENY],
         })
         self.assertEqual(create["headers"], {"Accept": "application/json", "Content-Type": "application/json"})
@@ -243,47 +242,86 @@ class ContractTests(unittest.TestCase):
             self.assertNotIn(GO_SECRET, call["url"] + json.dumps(call["body"], ensure_ascii=False))
             self.assertNotIn("x-opencode-session", {key.lower() for key in call["headers"]})
 
-    def test_second_call_reuses_scratch_but_creates_fresh_session(self):
+    def test_second_call_creates_fresh_session_without_scratch(self):
         transport = MockV2Transport(assistant_text='{"ok": true}')
-        provider = v2.OpenCodeV2GenerationProvider(transport)
+        provider = v2.OpenCodeV2GenerationProvider(transport, location_directory=LOCATION)
         provider.generate(MESSAGES)
         provider.generate(MESSAGES)
         self.assertEqual([call["op"] for call in transport.calls], [
-            "scratch", "create", "prompt", "wait", "messages", "delete",
+            "create", "prompt", "wait", "messages", "delete",
             "create", "prompt", "wait", "messages", "delete",
         ])
-        self.assertEqual(transport.calls[1]["body"]["model"], MODEL)
-        self.assertEqual(transport.calls[1]["body"]["permissions"], [DENY])
-        self.assertEqual(transport.calls[6]["body"]["model"], MODEL)
-        self.assertEqual(transport.calls[2]["url"], "http://127.0.0.1:4096/api/session/ses_test_1/prompt")
-        self.assertEqual(transport.calls[7]["url"], "http://127.0.0.1:4096/api/session/ses_test_2/prompt")
-        self.assertNotIn("Прошлый вопрос", transport.calls[7]["body"]["text"].split("Текущий вопрос")[-1])
+        self.assertEqual(transport.calls[0]["body"]["model"], MODEL)
+        self.assertEqual(transport.calls[0]["body"]["permissions"], [DENY])
+        self.assertEqual(transport.calls[0]["body"]["location"], {"directory": LOCATION})
+        self.assertEqual(transport.calls[5]["body"]["model"], MODEL)
+        self.assertEqual(transport.calls[1]["url"], "http://127.0.0.1:4096/api/session/ses_test_1/prompt")
+        self.assertEqual(transport.calls[6]["url"], "http://127.0.0.1:4096/api/session/ses_test_2/prompt")
+        self.assertNotIn("Прошлый вопрос", transport.calls[6]["body"]["text"].split("Текущий вопрос")[-1])
 
     def test_base_url_validation_and_required_transport(self):
         with self.assertRaises(TypeError):
             v2.OpenCodeV2GenerationProvider()
         with self.assertRaises(TypeError):
-            v2.OpenCodeV2GenerationProvider(None)
+            v2.OpenCodeV2GenerationProvider(MockV2Transport())
+        with self.assertRaises(TypeError):
+            v2.OpenCodeV2GenerationProvider(None, location_directory=LOCATION)
         for url in ("http://example.com:4096", "https://192.168.1.5:4096", "http://user:pw@127.0.0.1:4096",
                     "http://127.0.0.1:4096/v1", "http://127.0.0.1:4096?x=1", "ftp://127.0.0.1:4096"):
             with self.subTest(url=url):
                 with self.assertRaises(ValueError):
-                    v2.OpenCodeV2GenerationProvider(MockV2Transport(), base_url=url)
+                    v2.OpenCodeV2GenerationProvider(
+                        MockV2Transport(), location_directory=LOCATION, base_url=url
+                    )
+
+    def test_location_directory_validation_is_portable_and_safe(self):
+        accepted = [
+            (r"D:\RAG-Agent", r"D:\RAG-Agent"),
+            ("D:/RAG-Agent/", r"D:\RAG-Agent"),
+            ("/srv/opencode-agent", "/srv/opencode-agent"),
+            ("/var/lib/opencode-agent/", "/var/lib/opencode-agent"),
+        ]
+        for configured, expected in accepted:
+            with self.subTest(accepted=configured):
+                transport = MockV2Transport(assistant_text='{"ok": true}')
+                provider = v2.OpenCodeV2GenerationProvider(transport, location_directory=configured)
+                provider.generate(MESSAGES, timeout=2.0)
+                self.assertEqual(transport.calls[0]["body"]["location"], {"directory": expected})
+                self.assertEqual([c["op"] for c in transport.calls],
+                                 ["create", "prompt", "wait", "messages", "delete"])
+        invalid = [
+            None, "", "RAG-Agent", "D:RAG-Agent", "relative/path", ".", "..",
+            "/", "//srv/agent", "/srv", "/opt", "/var", "/var/lib", "/srv/../RAG",
+            "/srv/./agent", "/etc/agent", "/usr/agent", "/home/user/agent",
+            "/tmp/agent", "/var/tmp/agent", "/root/agent",
+            "C:\\", "C:/", "C:\\Windows\\agent", "C:\\Users\\Name\\agent",
+            "C:\\Program Files\\agent", "C:\\ProgramData\\agent",
+            "C:\\Temp\\agent", "\\\\server\\share", "D:\\RAG-Agent\\..\\RAG",
+            "D:\\RAG-Agent\\ ", "D:\\RAG-Agent.", "D:\\CON\\agent",
+            str(ROOT), str(ROOT / "data"), str(ROOT.parent),
+        ]
+        for location in invalid:
+            with self.subTest(location=location):
+                with self.assertRaises(ValueError):
+                    v2.OpenCodeV2GenerationProvider(MockV2Transport(), location_directory=location)
 
     def test_custom_headers_do_not_leak_and_accept_is_enforced(self):
         transport = MockV2Transport(assistant_text='{"ok": true}')
         secret_header = "Bearer local-service-token-secret"
         provider = v2.OpenCodeV2GenerationProvider(
-            transport, headers={"Authorization": secret_header, "Accept": "text/plain"},
+            transport, location_directory=LOCATION,
+            headers={"Authorization": secret_header, "Accept": "text/plain"},
         )
         provider.generate(MESSAGES)
-        prompt = transport.calls[2]
+        prompt = transport.calls[1]
         self.assertEqual(prompt["headers"]["Authorization"], secret_header)
         self.assertEqual(prompt["headers"]["Accept"], "application/json")
         self.assertEqual(prompt["headers"]["Content-Type"], "application/json")
 
-        transport.hooks["scratch"] = lambda t, i: (_ for _ in ()).throw(RuntimeError(secret_header))
-        fresh_provider = v2.OpenCodeV2GenerationProvider(transport, headers={"Authorization": secret_header})
+        transport.hooks["create"] = lambda t, i: (_ for _ in ()).throw(RuntimeError(secret_header))
+        fresh_provider = v2.OpenCodeV2GenerationProvider(
+            transport, location_directory=LOCATION, headers={"Authorization": secret_header}
+        )
         with self.assertRaises(engine.GenerationProviderError) as ctx:
             fresh_provider.generate(MESSAGES)
         self.assertNotIn("local-service-token-secret", str(ctx.exception))
@@ -326,7 +364,7 @@ class ContractTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         transport = MockV2Transport(assistant_text='{"ok": true}')
         with redirect_stdout(out), redirect_stderr(err):
-            v2.OpenCodeV2GenerationProvider(transport).generate(MESSAGES)
+            v2.OpenCodeV2GenerationProvider(transport, location_directory=LOCATION).generate(MESSAGES)
         self.assertEqual(out.getvalue(), "")
         self.assertEqual(err.getvalue(), "")
 
@@ -334,7 +372,7 @@ class ContractTests(unittest.TestCase):
 class ChatAnswerIntegrationTests(unittest.TestCase):
     def test_full_chat_answer_path_through_adapter_to_verified_citations(self):
         transport = MockV2Transport(assistant_text=valid_answer_json())
-        provider = v2.OpenCodeV2GenerationProvider(transport)
+        provider = v2.OpenCodeV2GenerationProvider(transport, location_directory=LOCATION)
         search_calls = []
 
         def fake_search(payload):
@@ -357,8 +395,8 @@ class ChatAnswerIntegrationTests(unittest.TestCase):
         }])
         self.assertEqual(search_calls, [{"question": "Какие этапы?", "top_k": 5}])
         self.assertEqual([call["op"] for call in transport.calls],
-                         ["scratch", "create", "prompt", "wait", "messages", "delete"])
-        prompt_text = transport.calls[2]["body"]["text"]
+                         ["create", "prompt", "wait", "messages", "delete"])
+        prompt_text = transport.calls[1]["body"]["text"]
         self.assertIn("4.1. Подготовительный этап. 4.2. Основной этап.", prompt_text)
         self.assertIn("Прошлый вопрос", prompt_text)
         self.assertIn("Верни строго один JSON-объект", prompt_text)
@@ -369,7 +407,7 @@ class ChatAnswerIntegrationTests(unittest.TestCase):
         self.assertNotIn(RAG_SECRET, rendered)
         self.assertNotIn(GO_SECRET, prompt_text)
         self.assertNotIn(RAG_SECRET, prompt_text)
-        self.assertEqual(transport.calls[0]["body"], None)
+        self.assertEqual(transport.calls[0]["body"]["location"], {"directory": LOCATION})
 
     def test_adapter_refusal_and_invalid_citations_remain_refusals(self):
         refusal = json.dumps({
@@ -379,7 +417,7 @@ class ChatAnswerIntegrationTests(unittest.TestCase):
         transport = MockV2Transport(assistant_text=refusal)
         result = engine.chat_answer(
             {"question": "Какая зарплата?", "top_k": 5},
-            provider=v2.OpenCodeV2GenerationProvider(transport), config=CONFIG,
+            provider=v2.OpenCodeV2GenerationProvider(transport, location_directory=LOCATION), config=CONFIG,
             search_func=lambda payload: make_search_result(),
         )
         self.assertEqual(result["status"], "refused")
@@ -393,7 +431,7 @@ class ChatAnswerIntegrationTests(unittest.TestCase):
         transport = MockV2Transport(assistant_text=bad)
         result = engine.chat_answer(
             {"question": "Какие этапы?", "top_k": 5},
-            provider=v2.OpenCodeV2GenerationProvider(transport), config=CONFIG,
+            provider=v2.OpenCodeV2GenerationProvider(transport, location_directory=LOCATION), config=CONFIG,
             search_func=lambda payload: make_search_result(),
         )
         self.assertEqual(result["status"], "refused")
@@ -413,6 +451,7 @@ class ChatAnswerIntegrationTests(unittest.TestCase):
 
 class ErrorAndIsolationTests(unittest.TestCase):
     def _provider(self, transport, **kwargs):
+        kwargs.setdefault("location_directory", LOCATION)
         return v2.OpenCodeV2GenerationProvider(transport, **kwargs)
 
     def _ops(self, transport):
@@ -432,7 +471,7 @@ class ErrorAndIsolationTests(unittest.TestCase):
         self.assertIn("ProviderRequestError", message)
         self.assertNotIn(GO_SECRET, message)
         self.assertNotIn("upstream secret", message)
-        self.assertEqual(self._ops(transport), ["scratch", "create", "prompt", "delete"])
+        self.assertEqual(self._ops(transport), ["create", "prompt", "delete"])
 
         transport = MockV2Transport(assistant_text='{"ok": true}')
         transport.hooks["wait"] = lambda t, i: (
@@ -442,33 +481,22 @@ class ErrorAndIsolationTests(unittest.TestCase):
             self._provider(transport).generate(MESSAGES)
         self.assertIn("ServiceUnavailableError", str(ctx.exception))
         self.assertNotIn(GO_SECRET, str(ctx.exception))
-        self.assertEqual(self._ops(transport), ["scratch", "create", "prompt", "wait", "delete"])
+        self.assertEqual(self._ops(transport), ["create", "prompt", "wait", "delete"])
 
         transport = MockV2Transport(assistant_text='{"ok": true}')
         transport.hooks["messages"] = lambda t, i: (200, b"not json " + GO_SECRET.encode("utf-8"))
         with self.assertRaises(engine.GenerationProviderError) as ctx:
             self._provider(transport).generate(MESSAGES)
         self.assertEqual(str(ctx.exception), "OpenCode V2 returned invalid JSON")
-        self.assertEqual(self._ops(transport), ["scratch", "create", "prompt", "wait", "messages", "delete"])
+        self.assertEqual(self._ops(transport), ["create", "prompt", "wait", "messages", "delete"])
 
-    def test_scratch_and_session_contract_violations_are_rejected(self):
-        bad_scratch = [
-            (200, b"[]"), (200, b"{}"), (200, json.dumps({"directory": "relative/path"}).encode()),
-            (200, json.dumps({"directory": "/tmp/bad\x00path"}).encode()), (500, b'{"_tag":"UnknownError"}'),
-        ]
-        for status, raw in bad_scratch:
-            with self.subTest(scratch=raw):
-                transport = MockV2Transport()
-                transport.hooks["scratch"] = lambda t, i, s=status, r=raw: (s, r)
-                with self.assertRaises(engine.GenerationProviderError):
-                    self._provider(transport).generate(MESSAGES)
-                self.assertEqual(self._ops(transport), ["scratch"])
-
+    def test_session_contract_violations_are_rejected(self):
         mutations = [
             {"parentID": "ses_parent"},
             {"fork": {"sessionID": "ses_parent", "boundary": "start"}},
             {"location": {"directory": "/tmp/other"}},
             {"model": {"id": "gpt-6.3-astra", "providerID": "openai"}},
+            {"model": {"id": "deepseek-v4.1-flash", "providerID": "opencode-go", "variant": "low"}},
             {"permissions": [{"action": "read", "resource": "*", "effect": "allow"}]},
             {"permissions": []},
         ]
@@ -482,19 +510,72 @@ class ErrorAndIsolationTests(unittest.TestCase):
                 transport.hooks["create"] = bad_session
                 with self.assertRaises(engine.GenerationProviderError):
                     self._provider(transport).generate(MESSAGES)
-                self.assertEqual(self._ops(transport), ["scratch", "create", "delete"])
+                self.assertEqual(self._ops(transport), ["create", "delete"])
 
         transport = MockV2Transport()
         transport.hooks["create"] = lambda t, i: t.encode(200, {"data": {"id": "not-a-session"}})
         with self.assertRaises(engine.GenerationProviderError):
             self._provider(transport).generate(MESSAGES)
-        self.assertEqual(self._ops(transport), ["scratch", "create"])
+        self.assertEqual(self._ops(transport), ["create"])
 
         transport = MockV2Transport()
         transport.hooks["create"] = lambda t, i: t.encode(200, {"data": {"id": "ses_x/parent"}})
         with self.assertRaises(engine.GenerationProviderError):
             self._provider(transport).generate(MESSAGES)
-        self.assertEqual(self._ops(transport), ["scratch", "create"])
+        self.assertEqual(self._ops(transport), ["create"])
+
+    def test_missing_or_null_model_and_non_single_deny_rules_fail_closed_before_prompt(self):
+        def clear(key):
+            return lambda data: data.pop(key)
+
+        cases = [
+            ("model_missing", clear("model")),
+            ("model_null", lambda data: data.__setitem__("model", None)),
+            ("permissions_missing", clear("permissions")),
+            ("permissions_null", lambda data: data.__setitem__("permissions", None)),
+            ("permissions_not_list", lambda data: data.__setitem__("permissions", dict(DENY))),
+            ("permissions_empty", lambda data: data.__setitem__("permissions", [])),
+            ("permissions_allow_only", lambda data: data.__setitem__(
+                "permissions", [{"action": "*", "resource": "*", "effect": "allow"}]
+            )),
+            ("permissions_wrong_resource", lambda data: data.__setitem__(
+                "permissions", [{"action": "*", "resource": "read", "effect": "deny"}]
+            )),
+            ("permissions_wrong_action", lambda data: data.__setitem__(
+                "permissions", [{"action": "read", "resource": "*", "effect": "deny"}]
+            )),
+            ("permissions_wrong_effect", lambda data: data.__setitem__(
+                "permissions", [{"action": "*", "resource": "*", "effect": "ask"}]
+            )),
+            ("permissions_extra_key", lambda data: data.__setitem__(
+                "permissions", [{**DENY, "extra": "x"}]
+            )),
+            ("permissions_extra_allow_before_deny", lambda data: data.__setitem__(
+                "permissions", [{"action": "*", "resource": "*", "effect": "allow"}, dict(DENY)]
+            )),
+            ("permissions_extra_deny_after", lambda data: data.__setitem__(
+                "permissions", [dict(DENY), {"action": "read", "resource": "*", "effect": "deny"}]
+            )),
+            ("permissions_duplicate_deny", lambda data: data.__setitem__(
+                "permissions", [dict(DENY), dict(DENY)]
+            )),
+        ]
+        for name, mutate in cases:
+            with self.subTest(name=name):
+                transport = MockV2Transport(assistant_text='{"ok": true}')
+
+                def bad_session(t, i, m=mutate):
+                    data = t.session_data("ses_bad", i["body"])
+                    m(data)
+                    return t.encode(200, {"data": data})
+
+                transport.hooks["create"] = bad_session
+                with self.assertRaises(engine.GenerationProviderError):
+                    self._provider(transport).generate(MESSAGES)
+                self.assertEqual(self._ops(transport), ["create", "delete"])
+                self.assertEqual([c["op"] for c in transport.calls if c["op"] in {"prompt", "wait"}], [])
+                self.assertEqual(transport.calls[1]["sid"], "ses_bad")
+                self.assertEqual(transport.calls[1]["method"], "DELETE")
 
     def test_prompt_response_mismatch_is_rejected(self):
         mutations = [
@@ -518,7 +599,7 @@ class ErrorAndIsolationTests(unittest.TestCase):
                 transport.hooks["prompt"] = bad_prompt
                 with self.assertRaises(engine.GenerationProviderError):
                     self._provider(transport).generate(MESSAGES)
-                self.assertEqual(self._ops(transport), ["scratch", "create", "prompt", "delete"])
+                self.assertEqual(self._ops(transport), ["create", "prompt", "delete"])
 
     def test_foreign_messages_and_assistant_contract_violations(self):
         mutations = [
@@ -574,7 +655,7 @@ class ErrorAndIsolationTests(unittest.TestCase):
                 with self.assertRaises(engine.GenerationProviderError) as ctx:
                     self._provider(transport).generate(MESSAGES)
                 self.assertNotIn(GO_SECRET, str(ctx.exception))
-                self.assertEqual(self._ops(transport), ["scratch", "create", "prompt", "wait", "messages", "delete"])
+                self.assertEqual(self._ops(transport), ["create", "prompt", "wait", "messages", "delete"])
 
         transport = MockV2Transport(assistant_text='{"ok": true}')
         def error_reply(t, i):
@@ -594,7 +675,7 @@ class ErrorAndIsolationTests(unittest.TestCase):
         def allow_switch(t, i):
             payload = t.messages_payload(i["sid"], t.sessions[i["sid"]]["prompt"])
             payload["data"].insert(0, {
-                "id": "msg_ms", "time": {"created": 1}, "type": "model-switched", "model": dict(MODEL),
+                "id": "msg_ms", "time": {"created": 1}, "type": "model-switched", "model": dict(MODEL_RESPONSE),
             })
             return t.encode(200, payload)
         transport.hooks["messages"] = allow_switch
@@ -607,13 +688,13 @@ class ErrorAndIsolationTests(unittest.TestCase):
         for value in bad_results:
             with self.subTest(value=type(value)):
                 transport = MockV2Transport()
-                transport.hooks["scratch"] = lambda t, i, v=value: v
+                transport.hooks["create"] = lambda t, i, v=value: v
                 with self.assertRaises(engine.GenerationProviderError):
                     self._provider(transport).generate(MESSAGES)
-                self.assertEqual(self._ops(transport), ["scratch"])
+                self.assertEqual(self._ops(transport), ["create"])
         for exc in (OSError("network " + GO_SECRET), ValueError("bad " + GO_SECRET)):
             transport = MockV2Transport()
-            transport.hooks["scratch"] = lambda t, i, e=exc: (_ for _ in ()).throw(e)
+            transport.hooks["create"] = lambda t, i, e=exc: (_ for _ in ()).throw(e)
             with self.assertRaises(engine.GenerationProviderError) as ctx:
                 self._provider(transport).generate(MESSAGES)
             self.assertEqual(str(ctx.exception), "OpenCode V2 transport error")
@@ -627,8 +708,8 @@ class ErrorAndIsolationTests(unittest.TestCase):
         self.assertEqual(str(ctx.exception), "OpenCode V2 request timed out")
         self.assertNotIn(GO_SECRET, str(ctx.exception))
         self.assertEqual(self._ops(transport),
-                         ["scratch", "create", "prompt", "wait", "interrupt", "delete"])
-        interrupt = transport.calls[4]
+                         ["create", "prompt", "wait", "interrupt", "delete"])
+        interrupt = transport.calls[3]
         self.assertEqual(interrupt["url"], "http://127.0.0.1:4096/api/session/ses_test_1/interrupt")
         self.assertIsNone(interrupt["body"])
         self.assertLessEqual(interrupt["timeout"], v2.CLEANUP_TIMEOUT_SECONDS)
@@ -647,7 +728,7 @@ class ErrorAndIsolationTests(unittest.TestCase):
             self._provider(transport, clock=clock).generate(MESSAGES, timeout=0.5)
         self.assertEqual(str(ctx.exception), "OpenCode V2 request timed out")
         self.assertEqual(self._ops(transport),
-                         ["scratch", "create", "prompt", "wait", "interrupt", "delete"])
+                         ["create", "prompt", "wait", "interrupt", "delete"])
 
     def test_cleanup_failure_after_success_and_after_primary_error(self):
         transport = MockV2Transport(assistant_text='{"ok": true}')
@@ -672,7 +753,7 @@ class ErrorAndIsolationTests(unittest.TestCase):
         self.assertIn("model does not match", str(ctx.exception))
         self.assertNotIn("cleanup", str(ctx.exception))
         self.assertNotIn(GO_SECRET, str(ctx.exception))
-        self.assertEqual(self._ops(transport), ["scratch", "create", "prompt", "wait", "messages", "delete"])
+        self.assertEqual(self._ops(transport), ["create", "prompt", "wait", "messages", "delete"])
 
     def test_timeout_value_validation_happens_before_transport(self):
         transport = MockV2Transport()

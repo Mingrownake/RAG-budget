@@ -6,12 +6,11 @@ does not create a transport, performs no network calls and logs nothing.
 All requests go through an injected Transport callable: unit tests use a mock
 transport, and tests/test_opencode_v2_http.py injects the separate stdlib
 loopback transport (opencode_v2_http.py) against a temporary local HTTP
-server. No real OpenCode or OpenCode Go calls are made.
+server. No live OpenCode or OpenCode Go calls are made by this module.
 
-Official schema evidence (https://opencode.ai/docs/openapi.json, fetched
-27.12.2026, title "opencode HttpApi", version 0.0.1):
-  POST /api/experimental/location/scratch -> Location.PublicRef {directory}
-      "Create a persistent working directory for a session without a project."
+Official schema evidence (https://opencode.ai/docs/openapi.json and the local
+V2.6.7 /openapi.json, fetched 27.12.2026, title "opencode HttpApi", version
+0.0.1):
   POST /api/session body {model, location, permissions} -> {data: Session.Info}
       permissions: "Applied on top of the agent's rules."
   POST /api/session/{sessionID}/prompt body {text} -> {data: Session.Inbox.User}
@@ -19,26 +18,32 @@ Official schema evidence (https://opencode.ai/docs/openapi.json, fetched
   GET  /api/session/{sessionID}/message -> SessionMessagesResponse
   POST /api/session/{sessionID}/interrupt -> 200 SessionInterruptResponse
   DELETE /api/session/{sessionID} -> 204 ("Delete a session and its child sessions.")
+The experimental scratch route is deliberately not used: V2.6.7 gates it on
+the no_project feature flag (ForbiddenError when disabled), while the adapter
+uses an explicitly configured, existing, empty dedicated location directory
+that the caller creates beforehand. The adapter never creates directories.
 
-Isolation contract: one fresh session per generate() in a project-less scratch
-location, explicit model opencode-go/deepseek-v4.1-flash, session permissions
-deny-all ({action:"*", resource:"*", effect:"deny"}), one user text prompt,
-no files/skills/agents, model and non-text isolation checks on the reply, and
-best-effort interrupt + delete in finally. The session prompt API accepts only
-user text, so the system prompt and bounded history from answer_engine are
-serialized into one user message; limitations are documented in
-docs/OPENCODE_V2.md.
+Isolation contract: one fresh session per generate() in the configured
+dedicated location, explicit model opencode-go/deepseek-v4.1-flash, session
+permissions deny-all ({action:"*", resource:"*", effect:"deny"}), one user
+text prompt, no files/skills/agents, model and non-text isolation checks on
+the reply, and best-effort interrupt + delete in finally. A deny-all session
+configuration is not proof of OS-level sandboxing. The session prompt API
+accepts only user text, so the system prompt and bounded history from
+answer_engine are serialized into one user message; limitations are
+documented in docs/OPENCODE_V2.md.
 """
 from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import sys
-import threading
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from answer_engine import GENERATION_TIMEOUT_SECONDS, GenerationProviderError
@@ -49,12 +54,28 @@ MODEL_ID = "deepseek-v4.1-flash"
 MODEL_REF = {"id": MODEL_ID, "providerID": MODEL_PROVIDER_ID}
 DENY_ALL_RULE = {"action": "*", "resource": "*", "effect": "deny"}
 OPENCODE_V2_BASE_URL = "http://127.0.0.1:4096"
+REPO_ROOT = Path(__file__).resolve().parents[1]
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_PROMPT_CHARS = 16000
 MAX_ASSISTANT_TEXT_CHARS = 16000
 CLEANUP_TIMEOUT_SECONDS = 5.0
 ALLOWED_FINISH = frozenset({"stop", "length", "tool-calls", "content-filter", "error", "unknown"})
 SAFE_LABEL_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
+WINDOWS_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
+WINDOWS_BAD_CHARS_RE = re.compile(r'[<>:"|?*]')
+WINDOWS_RESERVED = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+UNSAFE_POSIX_FIRST = frozenset({
+    "bin", "boot", "dev", "etc", "home", "lib", "lib64", "proc", "root",
+    "run", "sbin", "sys", "tmp", "usr",
+})
+UNSAFE_WINDOWS_FIRST = frozenset({
+    "windows", "program files", "program files (x86)", "programdata",
+    "$recycle.bin", "system volume information", "perflogs", "temp", "tmp",
+})
 
 # transport(method, url, headers, body_bytes_or_none, timeout) -> (status, raw_bytes)
 Transport = Callable[[str, str, Mapping[str, str], bytes | None, float], tuple[int, bytes]]
@@ -70,10 +91,100 @@ def _safe_label(value: Any, default: str = "unknown") -> str:
     return default
 
 
-def _is_absolute_path(value: str) -> bool:
-    if not value or len(value) > 4096 or any(ord(ch) < 32 for ch in value):
+def _normalize_location_path(value: Any) -> tuple[str, str]:
+    error = ValueError("location_directory must be an explicit absolute directory path")
+    if not isinstance(value, str) or not value or len(value) > 2048:
+        raise error
+    if value != value.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise error
+    if value.startswith("\\\\"):
+        raise error
+    if WINDOWS_ABS_RE.match(value):
+        drive = value[:2].upper()
+        rest = value[2:]
+        if rest[:1] in {"\\", "/"}:
+            rest = rest[1:]
+        segments = re.split(r"[\\/]", rest)
+        while segments and segments[-1] == "":
+            segments.pop()
+        if not segments or any(segment in {"", ".", ".."} for segment in segments):
+            raise error
+        for segment in segments:
+            if (
+                segment != segment.strip()
+                or segment.endswith(".")
+                or WINDOWS_BAD_CHARS_RE.search(segment)
+                or segment.casefold() in WINDOWS_RESERVED
+            ):
+                raise error
+        return "windows", drive + "\\" + "\\".join(segments)
+    if value.startswith("/") and not value.startswith("//"):
+        segments = value[1:].split("/")
+        while segments and segments[-1] == "":
+            segments.pop()
+        if not segments or any(segment in {"", ".", ".."} for segment in segments):
+            raise error
+        return "posix", "/" + "/".join(segments)
+    raise error
+
+
+def _location_contains(parent: str, child: str, style: str) -> bool:
+    if style == "windows":
+        parent_key, child_key = parent.casefold(), child.casefold()
+        return child_key == parent_key or child_key.startswith(parent_key + "\\")
+    return child == parent or child.startswith(parent.rstrip("/") + "/")
+
+
+def _validate_location_directory(value: Any) -> tuple[str, str]:
+    error = ValueError("location_directory is not a safe dedicated directory")
+    style, normalized = _normalize_location_path(value)
+    if style == "windows":
+        segments = normalized[3:].split("\\")
+        first = segments[0].casefold()
+        if first in UNSAFE_WINDOWS_FIRST or first == "users":
+            raise error
+    else:
+        segments = normalized[1:].split("/")
+        first = segments[0].casefold()
+        if first in UNSAFE_POSIX_FIRST:
+            raise error
+        if first in {"srv", "opt", "var"} and len(segments) == 1:
+            raise error
+        if first == "var" and len(segments) >= 2:
+            second = segments[1].casefold()
+            if second in {"tmp", "log", "run", "cache"} or (second == "lib" and len(segments) == 2):
+                raise error
+    local_style = "windows" if os.name == "nt" else "posix"
+    if style == local_style:
+        protected: list[str] = []
+        try:
+            home_style, home = _normalize_location_path(str(Path.home()))
+            if home_style == style:
+                protected.append(home)
+        except ValueError:
+            pass
+        try:
+            repo_style, repo = _normalize_location_path(str(REPO_ROOT))
+            if repo_style == style:
+                protected.append(repo)
+        except ValueError:
+            pass
+        for root in protected:
+            if _location_contains(root, normalized, style) or _location_contains(normalized, root, style):
+                raise error
+    return style, normalized
+
+
+def _location_matches(actual: Any, expected: str, style: str) -> bool:
+    try:
+        actual_style, normalized = _normalize_location_path(actual)
+    except ValueError:
         return False
-    return value.startswith("/") or bool(re.match(r"^[A-Za-z]:[\\/]", value))
+    if actual_style != style:
+        return False
+    if style == "windows":
+        return normalized.casefold() == expected.casefold()
+    return normalized == expected
 
 
 def _model_matches(model: Any) -> bool:
@@ -81,7 +192,7 @@ def _model_matches(model: Any) -> bool:
         return False
     if model.get("id") != MODEL_ID or model.get("providerID") != MODEL_PROVIDER_ID:
         return False
-    return model.get("variant") in (None, "")
+    return model.get("variant") in (None, "", "default")
 
 
 def _structured_error_message(error: Any, *, prefix: str) -> str:
@@ -161,8 +272,11 @@ class OpenCodeV2GenerationProvider:
     """Fresh-session GenerationProvider over the official local OpenCode V2 API.
 
     transport is required: this module creates no default transport and makes
-    no calls to a running OpenCode instance. The loopback HTTP transport is
-    injected programmatically by the caller.
+    no calls to a running OpenCode instance. location_directory is a required
+    explicit absolute path to an existing empty dedicated directory the caller
+    prepared beforehand; the adapter never creates directories and never uses
+    the experimental scratch route. The loopback HTTP transport is injected
+    programmatically by the caller.
     """
 
     name = "opencode-v2-local"
@@ -171,6 +285,7 @@ class OpenCodeV2GenerationProvider:
         self,
         transport: Transport,
         *,
+        location_directory: str,
         base_url: str = OPENCODE_V2_BASE_URL,
         headers: Mapping[str, str] | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -179,6 +294,7 @@ class OpenCodeV2GenerationProvider:
             raise TypeError("transport must be callable")
         if not callable(clock):
             raise TypeError("clock must be callable")
+        location_style, location = _validate_location_directory(location_directory)
         try:
             normalized = normalize_loopback_base_url(base_url)
         except BlockerError as exc:
@@ -196,8 +312,8 @@ class OpenCodeV2GenerationProvider:
         self._base_url = normalized
         self._headers = cleaned
         self._clock = clock
-        self._lock = threading.Lock()
-        self._scratch_location: str | None = None
+        self._location_style = location_style
+        self._location_directory = location
 
     def generate(
         self,
@@ -217,8 +333,7 @@ class OpenCodeV2GenerationProvider:
         session_id: str | None = None
         timed_out = False
         try:
-            location = self._get_scratch_location(deadline)
-            session_id, session_error = self._create_session(location, deadline)
+            session_id, session_error = self._create_session(self._location_directory, deadline)
             if session_error is not None:
                 raise session_error
             self._prompt(session_id, prompt, deadline)
@@ -297,27 +412,14 @@ class OpenCodeV2GenerationProvider:
         except (UnicodeDecodeError, ValueError):
             raise GenerationProviderError("OpenCode V2 returned invalid JSON") from None
 
-    def _get_scratch_location(self, deadline: float) -> str:
-        with self._lock:
-            if self._scratch_location is not None:
-                return self._scratch_location
-            payload = self._request_json("POST", "/api/experimental/location/scratch", None, deadline)
-            if not isinstance(payload, Mapping):
-                raise GenerationProviderError("OpenCode V2 returned an unexpected scratch location response")
-            directory = payload.get("directory")
-            if not isinstance(directory, str) or not _is_absolute_path(directory):
-                raise GenerationProviderError("OpenCode V2 returned an invalid scratch location")
-            self._scratch_location = directory
-            return directory
-
     def _create_session(
         self,
-        scratch_directory: str,
+        location_directory: str,
         deadline: float,
     ) -> tuple[str, GenerationProviderError | None]:
         body = {
             "model": dict(MODEL_REF),
-            "location": {"directory": scratch_directory},
+            "location": {"directory": location_directory},
             "permissions": [dict(DENY_ALL_RULE)],
         }
         payload = self._request_json("POST", "/api/session", body, deadline)
@@ -337,22 +439,25 @@ class OpenCodeV2GenerationProvider:
         if data.get("fork") is not None:
             return session_id, GenerationProviderError("OpenCode V2 returned a forked session")
         location = data.get("location")
-        if not isinstance(location, Mapping) or location.get("directory") != scratch_directory:
-            return session_id, GenerationProviderError("OpenCode V2 session is not in the scratch location")
+        if not isinstance(location, Mapping) or not _location_matches(
+            location.get("directory"), location_directory, self._location_style
+        ):
+            return session_id, GenerationProviderError("OpenCode V2 session is not in the configured location")
         model = data.get("model")
-        if model is not None and not _model_matches(model):
-            return session_id, GenerationProviderError("OpenCode V2 session model does not match")
+        if not _model_matches(model):
+            return session_id, GenerationProviderError(
+                "OpenCode V2 session model is missing or does not match"
+            )
         permissions = data.get("permissions")
-        if permissions is not None:
-            if (
-                not isinstance(permissions, list)
-                or not permissions
-                or not isinstance(permissions[-1], Mapping)
-                or dict(permissions[-1]) != DENY_ALL_RULE
-            ):
-                return session_id, GenerationProviderError(
-                    "OpenCode V2 session permissions do not include the deny-all rule"
-                )
+        if (
+            not isinstance(permissions, list)
+            or len(permissions) != 1
+            or not isinstance(permissions[0], Mapping)
+            or dict(permissions[0]) != DENY_ALL_RULE
+        ):
+            return session_id, GenerationProviderError(
+                "OpenCode V2 session permissions are not the single deny-all rule"
+            )
         return session_id, None
 
     def _session_path(self, session_id: str, suffix: str) -> str:

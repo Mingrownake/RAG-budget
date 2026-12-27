@@ -9,7 +9,8 @@ local HTTP server; no real OpenCode or OpenCode Go endpoint is contacted.
 Safety contract:
   * fixed origin http://127.0.0.1:<port> or http://[::1]:<port>, explicit port;
   * no redirects followed, no proxy/env proxy use, one fresh connection;
-  * method/route/query/body allowlist matching exactly the adapter's calls;
+  * method/route/query/body allowlist matching exactly the adapter's calls
+    (scratch route is deliberately not allowed);
   * header validation, no logging, header values never included in errors;
   * per-request deadline and capped response size; 204 returned as empty body;
   * safe fixed error messages; timeouts stay TimeoutError for the adapter.
@@ -41,7 +42,6 @@ FORBIDDEN_HEADERS = frozenset({
 
 _SID = r"[A-Za-z0-9_.~%:@!$&'()*+,;=-]{4,256}"
 _ROUTES: tuple[tuple[str, re.Pattern[str], str, bool], ...] = (
-    ("POST", re.compile(r"^/api/experimental/location/scratch$"), "", False),
     ("POST", re.compile(r"^/api/session$"), "", True),
     ("POST", re.compile(rf"^/api/session/(?P<sid>{_SID})/prompt$"), "", True),
     ("POST", re.compile(rf"^/api/experimental/session/(?P<sid>{_SID})/wait$"), "", False),

@@ -29,7 +29,9 @@ RAG_SECRET = "ragflow-secret-for-http-test"
 GO_SECRET = "go-secret-for-http-test"
 HEADER_SECRET = "local-fixture-header-secret"
 CONFIG = common.Config("http://127.0.0.1", RAG_SECRET, GO_SECRET)
+LOCATION = "/srv/opencode-agent"
 MODEL = {"id": "deepseek-v4.1-flash", "providerID": "opencode-go"}
+MODEL_RESPONSE = {"id": "deepseek-v4.1-flash", "providerID": "opencode-go", "variant": "default"}
 DENY = {"action": "*", "resource": "*", "effect": "deny"}
 MESSAGES = [
     {"role": "system", "content": "СИСТЕМНАЯ ИНСТРУКЦИЯ"},
@@ -97,7 +99,7 @@ def assistant_for_quotes(_sid, prompt):
 
 class FixtureV2:
     def __init__(self):
-        self.scratch = "/tmp/opencode-v2-http-fixture"
+        self.location = LOCATION
         self.port = 0
         self.origin = ""
         self.requests = []
@@ -126,8 +128,6 @@ class _FixtureHTTPServerV6(_FixtureHTTPServer):
 
 
 def _operation(method, path):
-    if method == "POST" and path == "/api/experimental/location/scratch":
-        return "scratch", None
     if method == "POST" and path == "/api/session":
         return "create", None
     parts = [part for part in path.split("/") if part]
@@ -231,22 +231,22 @@ class _FixtureHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json(status, payload)
             return
-        if op == "scratch":
-            self._send_json(200, {"directory": fixture.scratch})
-            return
         if op == "create":
             fixture.counter += 1
             new_sid = f"ses_http_{fixture.counter}"
             fixture.sessions[new_sid] = {"prompt": None, "create_body": json_body}
             location = (json_body or {}).get("location") if isinstance(json_body, dict) else {}
+            model = (json_body or {}).get("model") if isinstance(json_body, dict) else None
+            if isinstance(model, dict):
+                model = {**model, "variant": "default"}
             self._send_json(200, {"data": {
                 "id": new_sid,
                 "projectID": "prj_http_fixture",
                 "cost": 0,
                 "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
                 "time": {"created": 1, "updated": 1},
-                "location": {"directory": (location or {}).get("directory", fixture.scratch)},
-                "model": (json_body or {}).get("model") if isinstance(json_body, dict) else None,
+                "location": {"directory": (location or {}).get("directory", fixture.location)},
+                "model": model,
                 "permissions": (json_body or {}).get("permissions") if isinstance(json_body, dict) else None,
             }})
             return
@@ -278,7 +278,7 @@ class _FixtureHandler(BaseHTTPRequestHandler):
                     {"id": f"msg_user_{sid}", "time": {"created": 1}, "type": "user", "text": prompt},
                     {
                         "id": f"msg_asst_{sid}", "time": {"created": 2, "completed": 3},
-                        "type": "assistant", "agent": "build", "model": dict(MODEL),
+                        "type": "assistant", "agent": "build", "model": dict(MODEL_RESPONSE),
                         "content": [{"type": "text", "text": assistant_text}], "finish": "stop",
                     },
                     {"id": f"msg_idle_{sid}", "time": {"created": 4}, "type": "idle", "outcome": "succeeded"},
@@ -342,7 +342,10 @@ def provider_for(fixture, *, headers=None, max_response_bytes=http_transport.MAX
     transport = http_transport.LoopbackHttpTransport(
         fixture.base_url, max_response_bytes=max_response_bytes
     )
-    return v2.OpenCodeV2GenerationProvider(transport, base_url=fixture.base_url, headers=headers)
+    return v2.OpenCodeV2GenerationProvider(
+        transport, location_directory=fixture.state.location,
+        base_url=fixture.base_url, headers=headers,
+    )
 
 
 class LoopbackTransportValidationTests(unittest.TestCase):
@@ -385,6 +388,7 @@ class LoopbackTransportValidationTests(unittest.TestCase):
                 ("POST", base + "/api/session", None),
                 ("POST", base + "/api/session/ses_test_1/prompt", None),
                 ("POST", base + "/api/session/ses_test_1/prompt", b""),
+                ("POST", base + "/api/experimental/location/scratch", None),
                 ("POST", base + "/api/experimental/location/scratch", b"{}"),
                 ("GET", base + "/api/session/ses_test_1/message?order=asc", b"x"),
                 ("GET", base + "/api/session/ses_test_1/message", None),
@@ -410,7 +414,8 @@ class LoopbackTransportValidationTests(unittest.TestCase):
         fixture = FixtureServer()
         try:
             transport = http_transport.LoopbackHttpTransport(fixture.base_url)
-            url = fixture.base_url + "/api/experimental/location/scratch"
+            url = fixture.base_url + "/api/session"
+            body = b"{}"
             bad_headers = [
                 {"Host": "evil.example"}, {"Content-Length": "0"}, {"Connection": "keep-alive"},
                 {"Transfer-Encoding": "chunked"}, {"Proxy-Authorization": "Bearer " + HEADER_SECRET},
@@ -423,17 +428,19 @@ class LoopbackTransportValidationTests(unittest.TestCase):
             for headers in bad_headers:
                 with self.subTest(headers=list(headers)[:2]):
                     with self.assertRaises(http_transport.LoopbackTransportError) as ctx:
-                        transport("POST", url, headers, None, 2.0)
+                        transport("POST", url, headers, body, 2.0)
                     self.assertNotIn(HEADER_SECRET, str(ctx.exception))
             self.assertEqual(fixture.state.requests, [])
 
             out, err = io.StringIO(), io.StringIO()
             with redirect_stdout(out), redirect_stderr(err):
                 status, raw = transport(
-                    "POST", url, {"Accept": "application/json", "Authorization": "Bearer " + HEADER_SECRET}, None, 2.0
+                    "POST", url, {"Accept": "application/json", "Authorization": "Bearer " + HEADER_SECRET},
+                    body, 2.0,
                 )
             self.assertEqual(status, 200)
-            self.assertEqual(json.loads(raw.decode("utf-8")), {"directory": fixture.state.scratch})
+            parsed = json.loads(raw.decode("utf-8"))
+            self.assertEqual(parsed["data"]["location"]["directory"], fixture.state.location)
             self.assertEqual(fixture.state.requests[0]["headers"]["authorization"], "Bearer " + HEADER_SECRET)
             self.assertEqual(fixture.state.requests[0]["headers"]["host"], f"127.0.0.1:{fixture.port}")
             self.assertNotIn(HEADER_SECRET, raw.decode("utf-8"))
@@ -452,34 +459,34 @@ class LoopbackTransportValidationTests(unittest.TestCase):
             }
             with mock.patch.dict(os.environ, env, clear=False):
                 status, raw = transport(
-                    "POST", fixture.base_url + "/api/experimental/location/scratch",
-                    {"Accept": "application/json"}, None, 2.0,
+                    "POST", fixture.base_url + "/api/session",
+                    {"Accept": "application/json"}, b"{}", 2.0,
                 )
             self.assertEqual(status, 200)
-            self.assertEqual(json.loads(raw.decode("utf-8"))["directory"], fixture.state.scratch)
+            self.assertEqual(json.loads(raw.decode("utf-8"))["data"]["location"]["directory"], fixture.state.location)
         finally:
             fixture.close()
 
     def test_response_size_limit_declared_and_streamed_and_direct_timeout(self):
         fixture = FixtureServer()
         try:
-            fixture.state.raw_ops["scratch"] = (200, b"x" * 65)
+            fixture.state.raw_ops["create"] = (200, b"x" * 65)
             transport = http_transport.LoopbackHttpTransport(fixture.base_url, max_response_bytes=64)
             with self.assertRaises(http_transport.LoopbackTransportError) as ctx:
                 transport(
-                    "POST", fixture.base_url + "/api/experimental/location/scratch",
-                    {"Accept": "application/json"}, None, 2.0,
+                    "POST", fixture.base_url + "/api/session",
+                    {"Accept": "application/json"}, b"{}", 2.0,
                 )
             self.assertIn("too large", str(ctx.exception))
-            self.assertEqual(fixture.ops(), ["scratch"])
+            self.assertEqual(fixture.ops(), ["create"])
 
             fixture.state.raw_ops.clear()
-            fixture.state.delay_ops["scratch"] = 0.5
+            fixture.state.delay_ops["create"] = 0.5
             started = time.monotonic()
             with self.assertRaises(TimeoutError) as ctx:
                 transport(
-                    "POST", fixture.base_url + "/api/experimental/location/scratch",
-                    {"Accept": "application/json"}, None, 0.1,
+                    "POST", fixture.base_url + "/api/session",
+                    {"Accept": "application/json"}, b"{}", 0.1,
                 )
             elapsed = time.monotonic() - started
             self.assertEqual(str(ctx.exception), "OpenCode V2 loopback HTTP timeout")
@@ -504,22 +511,22 @@ class LoopbackTransportValidationTests(unittest.TestCase):
         provider = provider_for(fixture)
         result = provider.generate(MESSAGES, timeout=2.0)
         self.assertIn('"refused": true', result)
-        self.assertEqual(fixture.ops(), ["scratch", "create", "prompt", "wait", "messages", "delete"])
+        self.assertEqual(fixture.ops(), ["create", "prompt", "wait", "messages", "delete"])
         self.assertEqual(fixture.state.requests[0]["headers"]["host"], f"[::1]:{fixture.port}")
         self.assertEqual(fixture.state.sessions, {})
 
     def test_redirect_is_returned_without_following_or_leaking_location(self):
         fixture = FixtureServer()
         try:
-            fixture.state.redirect_ops.add("scratch")
+            fixture.state.redirect_ops.add("create")
             transport = http_transport.LoopbackHttpTransport(fixture.base_url)
             status, raw = transport(
-                "POST", fixture.base_url + "/api/experimental/location/scratch",
-                {"Accept": "application/json"}, None, 2.0,
+                "POST", fixture.base_url + "/api/session",
+                {"Accept": "application/json"}, b"{}", 2.0,
             )
             self.assertEqual(status, 302)
             self.assertIn(b"redirect secret body", raw)
-            self.assertEqual(fixture.ops(), ["scratch"])
+            self.assertEqual(fixture.ops(), ["create"])
             self.assertEqual(fixture.state.redirect_hits, 0)
         finally:
             fixture.close()
@@ -585,21 +592,21 @@ class RealHttpIntegrationTests(unittest.TestCase):
         }])
         self.assertEqual(result["provider"], {"name": "opencode-v2-local", "called": True})
         self.assertEqual(calls, [{"question": "Какие этапы включает контрольное мероприятие?", "top_k": 5}])
-        self.assertEqual(self.fixture.ops(), ["scratch", "create", "prompt", "wait", "messages", "delete"])
+        self.assertEqual(self.fixture.ops(), ["create", "prompt", "wait", "messages", "delete"])
         self.assertEqual(fixture.sessions, {})
-        create = fixture.requests[1]
+        create = fixture.requests[0]
         self.assertEqual(create["body"], {
-            "model": MODEL, "location": {"directory": fixture.scratch}, "permissions": [DENY],
+            "model": MODEL, "location": {"directory": fixture.location}, "permissions": [DENY],
         })
         self.assertEqual(fixture.requests[0]["headers"]["authorization"], "Bearer " + HEADER_SECRET)
-        self.assertIn(QUOTE1, fixture.requests[2]["body"]["text"])
-        self.assertIn("Верни строго один JSON-объект", fixture.requests[2]["body"]["text"])
-        self.assertEqual(fixture.requests[4]["query"], "order=asc")
-        self.assertEqual(fixture.requests[5]["method"], "DELETE")
+        self.assertIn(QUOTE1, fixture.requests[1]["body"]["text"])
+        self.assertIn("Верни строго один JSON-объект", fixture.requests[1]["body"]["text"])
+        self.assertEqual(fixture.requests[3]["query"], "order=asc")
+        self.assertEqual(fixture.requests[4]["method"], "DELETE")
         rendered = json.dumps(result, ensure_ascii=False)
         for secret in (GO_SECRET, RAG_SECRET, HEADER_SECRET):
             self.assertNotIn(secret, rendered)
-            self.assertNotIn(secret, fixture.requests[2]["body"]["text"])
+            self.assertNotIn(secret, fixture.requests[1]["body"]["text"])
 
     def test_two_requests_are_isolated_with_fresh_sessions_and_contexts(self):
         fixture = self.fixture.state
@@ -635,11 +642,12 @@ class RealHttpIntegrationTests(unittest.TestCase):
         prompts = [item for item in fixture.requests if item["op"] == "prompt"]
         self.assertEqual(len(creates), 2)
         self.assertEqual(len(prompts), 2)
-        self.assertEqual(len([item for item in fixture.requests if item["op"] == "scratch"]), 1)
         self.assertEqual(len([item for item in fixture.requests if item["op"] == "delete"]), 2)
         self.assertEqual(creates[0]["body"], creates[1]["body"])
+        self.assertEqual(creates[0]["body"]["location"], {"directory": fixture.location})
+        self.assertFalse(any(item["op"] == "scratch" for item in fixture.requests))
         self.assertEqual([item["op"] for item in fixture.requests], [
-            "scratch", "create", "prompt", "wait", "messages", "delete",
+            "create", "prompt", "wait", "messages", "delete",
             "create", "prompt", "wait", "messages", "delete",
         ])
         first_prompt, second_prompt = prompts[0]["body"]["text"], prompts[1]["body"]["text"]
@@ -665,7 +673,7 @@ class RealHttpIntegrationTests(unittest.TestCase):
         self.assertIn("HTTP 502", message)
         self.assertIn("ProviderRequestError", message)
         self.assertNotIn(GO_SECRET, message)
-        self.assertEqual(self.fixture.ops(), ["scratch", "create", "prompt", "delete"])
+        self.assertEqual(self.fixture.ops(), ["create", "prompt", "delete"])
         self.assertEqual(fixture.sessions, {})
 
         fixture.requests.clear()
@@ -693,7 +701,7 @@ class RealHttpIntegrationTests(unittest.TestCase):
         self.assertIn("temporary session cleanup failed", message)
         self.assertIn("HTTP 500", message)
         self.assertNotIn(GO_SECRET, message)
-        self.assertEqual(self.fixture.ops(), ["scratch", "create", "prompt", "wait", "messages", "delete"])
+        self.assertEqual(self.fixture.ops(), ["create", "prompt", "wait", "messages", "delete"])
 
     def test_timeout_over_real_http_interrupts_and_deletes_session(self):
         fixture = self.fixture.state
@@ -706,7 +714,7 @@ class RealHttpIntegrationTests(unittest.TestCase):
         self.assertEqual(str(ctx.exception), "OpenCode V2 request timed out")
         self.assertLess(elapsed, 0.7)
         self.assertEqual(self.fixture.ops(),
-                         ["scratch", "create", "prompt", "wait", "interrupt", "delete"])
+                         ["create", "prompt", "wait", "interrupt", "delete"])
         self.assertEqual(fixture.sessions, {})
 
     def test_redirect_response_is_refused_and_session_deleted(self):
@@ -718,18 +726,18 @@ class RealHttpIntegrationTests(unittest.TestCase):
         message = str(ctx.exception)
         self.assertIn("HTTP 302", message)
         self.assertNotIn("redirect secret", message)
-        self.assertEqual(self.fixture.ops(), ["scratch", "create", "prompt", "wait", "delete"])
+        self.assertEqual(self.fixture.ops(), ["create", "prompt", "wait", "delete"])
         self.assertEqual(fixture.redirect_hits, 0)
         self.assertEqual(fixture.sessions, {})
 
     def test_oversized_http_response_fails_safely_through_provider(self):
         fixture = self.fixture.state
-        fixture.raw_ops["scratch"] = (200, b"x" * 65)
+        fixture.raw_ops["create"] = (200, b"x" * 65)
         provider = provider_for(self.fixture, max_response_bytes=64)
         with self.assertRaises(engine.GenerationProviderError) as ctx:
             provider.generate(MESSAGES)
         self.assertEqual(str(ctx.exception), "OpenCode V2 transport error")
-        self.assertEqual(self.fixture.ops(), ["scratch"])
+        self.assertEqual(self.fixture.ops(), ["create"])
         self.assertEqual(fixture.sessions, {})
 
 
