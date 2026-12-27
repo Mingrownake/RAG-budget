@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Local-only web UI for KSP search: ranked fragments and context, no chat.
+"""Local-only web UI for KSP: search, Jev-selected excerpts and pluggable generation.
 
-Stdlib-only. Serves fixed static files and one POST JSON endpoint on
-127.0.0.1:8765, reusing the existing read-only search_ksp() function.
+Stdlib-only. Serves fixed static files and POST JSON endpoints on
+127.0.0.1:8765, reusing search_ksp() and answer_engine helpers.
 """
 from __future__ import annotations
 
@@ -22,6 +22,16 @@ for extra_path in (ROOT / "mcp", ROOT / "scripts"):
     if str(extra_path) not in sys.path:
         sys.path.insert(0, str(extra_path))
 
+from answer_engine import (  # noqa: E402
+    GenerationError,
+    GenerationFormatError,
+    GenerationProviderError,
+    GenerationUnavailableError,
+    JevApiError,
+    chat_answer,
+    get_capabilities,
+    select_excerpts,
+)
 from ragflow_common import ApiError, BlockerError, redact_text  # noqa: E402
 from ragflow_search_server import ValidationError, search_ksp  # noqa: E402
 
@@ -29,6 +39,7 @@ HOST = "127.0.0.1"
 PORT = 8765
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_BODY_BYTES = 8 * 1024
+POST_ENDPOINTS = {"/api/search", "/api/excerpts", "/api/chat"}
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; "
     "img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
@@ -65,10 +76,16 @@ class KspUiServer(ThreadingHTTPServer):
         *,
         static_dir: Path = STATIC_DIR,
         search_func: Callable[[Any], Mapping[str, Any]] = search_ksp,
+        excerpts_func: Callable[[Any], Mapping[str, Any]] = select_excerpts,
+        chat_func: Callable[[Any], Mapping[str, Any]] = chat_answer,
+        capabilities_func: Callable[[], Mapping[str, Any]] = get_capabilities,
     ):
         super().__init__(server_address, request_handler)
         self.static_dir = Path(static_dir)
         self.search_func = search_func
+        self.excerpts_func = excerpts_func
+        self.chat_func = chat_func
+        self.capabilities_func = capabilities_func
         host, port = self.server_address[:2]
         names = {host}
         if host in {"127.0.0.1", "::1"}:
@@ -147,8 +164,18 @@ class KspUiHandler(BaseHTTPRequestHandler):
         if not self._check_host():
             return
         path = urlsplit(self.path).path
-        if path == "/api/search":
+        if path in POST_ENDPOINTS:
             self._error_json(405, "method", "method not allowed", {"Allow": "POST"})
+            return
+        if path == "/api/capabilities":
+            try:
+                payload = self.server.capabilities_func()
+                if not isinstance(payload, Mapping):
+                    raise RuntimeError("capabilities did not return an object")
+            except Exception:  # noqa: BLE001 - never leak internals
+                self._error_json(500, "internal", "internal server error")
+                return
+            self._send_json(200, payload)
             return
         spec = STATIC_FILES.get(path)
         if spec is None:
@@ -166,7 +193,7 @@ class KspUiHandler(BaseHTTPRequestHandler):
         if not self._check_host():
             return
         path = urlsplit(self.path).path
-        if path != "/api/search":
+        if path not in POST_ENDPOINTS:
             self._error_json(404, "not_found", "not found")
             return
         origin = (self.headers.get("Origin") or "").strip().lower()
@@ -207,13 +234,34 @@ class KspUiHandler(BaseHTTPRequestHandler):
         if not isinstance(payload, dict):
             self._error_json(400, "validation", "request body must be a JSON object")
             return
+        if path == "/api/search":
+            handler = self.server.search_func
+        elif path == "/api/excerpts":
+            handler = self.server.excerpts_func
+        else:
+            handler = self.server.chat_func
         started = time.perf_counter()
         try:
-            result = self.server.search_func(payload)
+            result = handler(payload)
             if not isinstance(result, Mapping):
-                raise RuntimeError("search returned a non-object")
+                raise RuntimeError("handler returned a non-object")
         except ValidationError as exc:
             self._error_json(400, "validation", str(exc))
+            return
+        except JevApiError as exc:
+            self._error_json(502, "jev_api", str(exc))
+            return
+        except GenerationUnavailableError as exc:
+            self._error_json(503, "generation_unavailable", str(exc))
+            return
+        except GenerationFormatError as exc:
+            self._error_json(502, "generation_format", str(exc))
+            return
+        except GenerationProviderError as exc:
+            self._error_json(502, "generation_provider", str(exc))
+            return
+        except GenerationError as exc:
+            self._error_json(502, "generation_error", str(exc))
             return
         except ApiError as exc:
             self._error_json(502, "api", str(exc))
@@ -245,6 +293,9 @@ def make_server(
     *,
     static_dir: Path = STATIC_DIR,
     search_func: Callable[[Any], Mapping[str, Any]] = search_ksp,
+    excerpts_func: Callable[[Any], Mapping[str, Any]] = select_excerpts,
+    chat_func: Callable[[Any], Mapping[str, Any]] = chat_answer,
+    capabilities_func: Callable[[], Mapping[str, Any]] = get_capabilities,
 ) -> KspUiServer:
     try:
         address = ipaddress.ip_address(host)
@@ -254,7 +305,11 @@ def make_server(
         raise ValueError("host must be a loopback IP address")
     if not 0 <= port <= 65535:
         raise ValueError("port must be in 0..65535")
-    return KspUiServer((host, port), KspUiHandler, static_dir=static_dir, search_func=search_func)
+    return KspUiServer(
+        (host, port), KspUiHandler, static_dir=static_dir,
+        search_func=search_func, excerpts_func=excerpts_func, chat_func=chat_func,
+        capabilities_func=capabilities_func,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

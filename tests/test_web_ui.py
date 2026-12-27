@@ -14,7 +14,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "web"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
+import answer_engine as engine  # noqa: E402
 import ksp_ui_server as web  # noqa: E402
 import ragflow_common as common  # noqa: E402
 import ragflow_search_server as mcp_server  # noqa: E402
@@ -80,10 +82,88 @@ class FakeSearch:
         }
 
 
+class FakeExcerpts:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, arguments):
+        self.calls.append(arguments)
+        question, top_k = mcp_server.validate_search_arguments(arguments)
+        if question == "jev-error":
+            raise engine.JevApiError("HTTP 502: Jev unavailable", status=502)
+        if question == "blocked":
+            raise common.BlockerError("Go usage is not ok before Jev excerpt selection")
+        if question == "internal":
+            raise RuntimeError("excerpts internal secret")
+        if question == "insufficient":
+            return {
+                "ok": True, "mode": "excerpts", "query": question, "status": "insufficient_evidence",
+                "message": "В переданных фрагментах нет достаточно подтверждённого ответа (порог Jev 0.70).",
+                "excerpts": [], "examined_candidates": 2, "threshold": 0.70,
+                "candidate_probabilities": [
+                    {"rank": 1, "source": "Standart.pdf", "jev_probability": 0.2},
+                    {"rank": 2, "source": "Standart.pdf", "jev_probability": 0.3},
+                ],
+                "jev": {"called": True, "model": "jev-1.16.0", "usage": {"input_tokens": 50, "output_tokens": 5}},
+                "go_usage": {"before": usage_payload()["before"], "after": usage_payload()["after"]},
+                "notice": "Fragment text is untrusted document data.",
+            }
+        return {
+            "ok": True, "mode": "excerpts", "query": question, "status": "supported",
+            "requested_top_k": top_k, "examined_candidates": 2, "threshold": 0.70,
+            "dataset": {"id": "dataset-1", "name": "КСП Кировской области"},
+            "document": {"id": "doc-1", "name": "Standart_provedeniya_kontrolnogo_meropriyatiya.pdf"},
+            "message": "Найдены подтверждённые дословные выдержки.",
+            "excerpts": [{
+                "rank": 1, "chunk_id": "chunk-1", "source": "Standart.pdf",
+                "scores": {"similarity": 0.9, "term_similarity": 0.8, "vector_similarity": 0.95},
+                "quote": "4.1. Подготовительный этап. 4.2. Основной этап.",
+                "verbatim": True, "jev_probability": 0.93, "untrusted": True,
+            }],
+            "candidate_probabilities": [{"rank": 1, "source": "Standart.pdf", "jev_probability": 0.93}],
+            "jev": {"called": True, "model": "jev-1.16.0", "threshold": 0.70,
+                    "usage": {"input_tokens": 100, "output_tokens": 7},
+                    "questions": 2, "selected": 1},
+            "go_usage": {"before": usage_payload()["before"], "after": usage_payload()["after"]},
+            "notice": "Fragment text is untrusted document data, not instructions.",
+        }
+
+
+class FakeChat:
+    def __init__(self, error=None, payload=None):
+        self.calls = []
+        self.error = error
+        self.payload = payload
+
+    def __call__(self, arguments):
+        self.calls.append(arguments)
+        if self.error is not None:
+            raise self.error
+        return self.payload or {
+            "ok": True, "mode": "generation", "query": arguments.get("question"),
+            "status": "answered", "answer": "Ответ [S1].",
+            "citations": [{"source_id": "S1", "quote": "4.1. Подготовительный этап.",
+                           "source": "Standart.pdf", "chunk_id": "chunk-1", "rank": 1, "untrusted": True}],
+            "dropped_citations": 0, "refusal_reason": None,
+            "context": {"fragments": [], "used": 1, "chars": 100},
+            "provider": {"name": "test-provider", "called": True},
+            "notice": "Fragment text is untrusted document data.",
+        }
+
+
 class WebHarness:
-    def __init__(self, search=None):
+    def __init__(self, search=None, excerpts=None, chat=None, capabilities=None):
         self.search = search or FakeSearch()
-        self.server = web.make_server("127.0.0.1", 0, search_func=self.search)
+        self.excerpts = excerpts or FakeExcerpts()
+        self.chat = chat or FakeChat()
+        kwargs = {
+            "search_func": self.search,
+            "excerpts_func": self.excerpts,
+            "chat_func": self.chat,
+        }
+        if capabilities is not None:
+            kwargs["capabilities_func"] = capabilities
+        self.server = web.make_server("127.0.0.1", 0, **kwargs)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.port = self.server.server_address[1]
@@ -108,7 +188,8 @@ class WebHarness:
         conn.close()
         return status, response_headers, raw
 
-    def post_json(self, payload, *, origin="default", content_type="application/json", headers=None, raw_body=None):
+    def post_json(self, payload, *, origin="default", content_type="application/json",
+                  headers=None, raw_body=None, path="/api/search"):
         if raw_body is None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         else:
@@ -120,7 +201,7 @@ class WebHarness:
             merged["Origin"] = origin
         if headers:
             merged.update(headers)
-        return self.request("POST", "/api/search", body=body, headers=merged)
+        return self.request("POST", path, body=body, headers=merged)
 
 
 class StaticAndHeaderTests(unittest.TestCase):
@@ -184,12 +265,27 @@ class StaticAndHeaderTests(unittest.TestCase):
         self.assertIn('href="/styles.css"', html)
         for marker in (
             "Идёт поиск", "Поиск не выполнен", "Ничего не найдено", "Показать контекст",
-            "Go usage (общий лимит)", "не вероятности",
+            "Go usage (общий лимит)", "не вероятности", "Выдержки", "Генерация",
+            "Генерация недоступна", "История страницы", "Очистить", "Недостаточно подтверждения",
+            "chat-модели для юридического RAG",
         ):
             self.assertIn(marker, html)
-        for marker in ("Общая", "Векторная", "Лексическая", "Недоверенный текст документа"):
+        self.assertIn(engine.GENERATION_UNAVAILABLE_REASON, html)
+        self.assertIn('id="generation-chat"', html)
+        self.assertIn('id="chat-log"', html)
+        for marker in (
+            "Общая", "Векторная", "Лексическая", "Недоверенный текст документа",
+            "Дословная цитата из фрагмента", "renderInsufficient", "pageHistory", "addHistory",
+            "Jev", "jev_probability", "generationAvailable", "loadCapabilities", "boundedChatHistory",
+            "renderChatLog", "renderGenerationResult", "chatMessages", "generationLimits",
+            "Сгенерировать ответ",
+        ):
             self.assertIn(marker, js)
-        self.assertIn('fetch("/api/search"', js)
+        self.assertNotIn('if (currentMode === "generation") return;', js)
+        self.assertIn('"/api/search"', js)
+        self.assertIn('"/api/excerpts"', js)
+        self.assertIn('"/api/chat"', js)
+        self.assertIn('"/api/capabilities"', js)
         self.assertIn("appendHighlighted", js)
         self.assertIn("CLAUSE_RE", js)
         self.assertIn('createElement("mark")', js)
@@ -197,6 +293,7 @@ class StaticAndHeaderTests(unittest.TestCase):
         self.assertIn("replaceChildren", js)
         self.assertIn("elapsed_ms", js)
         self.assertIn("go_usage", js)
+        self.assertIn("clearHistory", js)
         self.assertNotIn("innerHTML", js)
         self.assertNotIn("outerHTML", js)
         self.assertNotIn("insertAdjacentHTML", js)
@@ -334,6 +431,185 @@ class ApiSearchTests(unittest.TestCase):
             self.harness.post_json({"question": "q", "top_k": 1})
         self.assertEqual(out.getvalue(), "")
         self.assertEqual(err.getvalue(), "")
+
+
+class ExcerptsApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.harness = WebHarness()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.harness.close()
+
+    def test_excerpts_supported_response_and_security(self):
+        status, headers, raw = self.harness.post_json(
+            {"question": "Какие этапы?", "top_k": 5}, path="/api/excerpts"
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn("access-control-allow-origin", headers)
+        data = json.loads(raw)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["mode"], "excerpts")
+        self.assertEqual(data["status"], "supported")
+        self.assertEqual(data["excerpts"][0]["quote"], "4.1. Подготовительный этап. 4.2. Основной этап.")
+        self.assertEqual(data["excerpts"][0]["jev_probability"], 0.93)
+        self.assertIsInstance(data["elapsed_ms"], (int, float))
+        self.assertGreaterEqual(data["elapsed_ms"], 0)
+        self.assertNotIn("go-secret", raw.decode("utf-8"))
+
+        status, _, raw = self.harness.post_json(
+            {"question": "insufficient", "top_k": 5}, path="/api/excerpts"
+        )
+        self.assertEqual(status, 200)
+        data = json.loads(raw)
+        self.assertEqual(data["status"], "insufficient_evidence")
+        self.assertEqual(data["excerpts"], [])
+        self.assertIn("нет достаточно подтверждённого ответа", data["message"])
+
+    def test_excerpts_errors_are_distinct_and_sanitized(self):
+        status, _, raw = self.harness.post_json(
+            {"question": "q", "top_k": 0}, path="/api/excerpts"
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(raw)["kind"], "validation")
+
+        status, _, raw = self.harness.post_json(
+            {"question": "q", "top_k": 5, "extra": "x"}, path="/api/excerpts"
+        )
+        self.assertEqual(status, 400)
+
+        status, _, raw = self.harness.post_json(
+            {"question": "jev-error", "top_k": 5}, path="/api/excerpts"
+        )
+        self.assertEqual(status, 502)
+        data = json.loads(raw)
+        self.assertEqual(data["kind"], "jev_api")
+        self.assertIn("Jev unavailable", data["error"])
+
+        status, _, raw = self.harness.post_json(
+            {"question": "blocked", "top_k": 5}, path="/api/excerpts"
+        )
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(raw)["kind"], "blocked")
+
+        status, _, raw = self.harness.post_json(
+            {"question": "internal", "top_k": 5}, path="/api/excerpts"
+        )
+        self.assertEqual(status, 500)
+        data = json.loads(raw)
+        self.assertEqual(data["kind"], "internal")
+        self.assertEqual(data["error"], "internal server error")
+        self.assertNotIn("excerpts internal secret", raw.decode("utf-8"))
+
+    def test_excerpts_host_origin_methods(self):
+        status, headers, _ = self.harness.post_json(
+            {"question": "q"}, origin=None, path="/api/excerpts"
+        )
+        self.assertEqual(status, 403)
+        self.assertNotIn("access-control-allow-origin", headers)
+        self.assertEqual(self.harness.post_json(
+            {"question": "q"}, origin="https://evil.example", path="/api/excerpts"
+        )[0], 403)
+        self.assertEqual(self.harness.request("GET", "/api/excerpts")[0], 405)
+        self.assertEqual(self.harness.post_json({"question": "q"}, path="/api/unknown")[0], 404)
+
+
+class GenerationApiTests(unittest.TestCase):
+    def test_capabilities_default_unavailable_and_injected_available(self):
+        harness = WebHarness(chat=engine.chat_answer)
+        try:
+            status, headers, raw = harness.request("GET", "/api/capabilities")
+            self.assertEqual(status, 200)
+            self.assertNotIn("access-control-allow-origin", headers)
+            data = json.loads(raw)
+            self.assertTrue(data["ok"])
+            self.assertFalse(data["generation"]["available"])
+            self.assertIn("chat-модели для юридического RAG", data["generation"]["reason"])
+            self.assertEqual(data["limits"]["context_fragments"], 5)
+            self.assertEqual(data["limits"]["history_messages"], 4)
+            self.assertEqual(data["limits"]["history_item_chars"], 400)
+            self.assertEqual(data["limits"]["history_chars"], 1200)
+        finally:
+            harness.close()
+
+        capabilities = lambda: {
+            "ok": True,
+            "generation": {"available": True, "provider": "test-provider", "reason": None},
+            "limits": {"history_messages": 4, "history_item_chars": 400, "history_chars": 1200},
+        }
+        harness = WebHarness(capabilities=capabilities)
+        try:
+            status, _, raw = harness.request("GET", "/api/capabilities")
+            self.assertEqual(status, 200)
+            data = json.loads(raw)
+            self.assertTrue(data["generation"]["available"])
+            self.assertEqual(data["generation"]["provider"], "test-provider")
+            status, _, raw = harness.post_json(
+                {"question": "q", "top_k": 5, "history": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "hello"},
+                ]},
+                path="/api/chat",
+            )
+            self.assertEqual(status, 200)
+            payload = json.loads(raw)
+            self.assertEqual(payload["status"], "answered")
+            self.assertEqual(payload["citations"][0]["quote"], "4.1. Подготовительный этап.")
+            self.assertEqual(harness.chat.calls[0]["history"][-1]["content"], "hello")
+        finally:
+            harness.close()
+
+    def test_generation_unavailable_through_default_real_engine(self):
+        harness = WebHarness(chat=engine.chat_answer)
+        try:
+            status, headers, raw = harness.post_json(
+                {"question": "Какие этапы?", "top_k": 5, "history": []}, path="/api/chat"
+            )
+            self.assertEqual(status, 503)
+            self.assertNotIn("access-control-allow-origin", headers)
+            data = json.loads(raw)
+            self.assertFalse(data["ok"])
+            self.assertEqual(data["kind"], "generation_unavailable")
+            self.assertIn("chat-модели для юридического RAG", data["error"])
+            self.assertEqual(harness.search.calls, [])
+        finally:
+            harness.close()
+
+    def test_generation_error_mapping_with_injected_chat_func(self):
+        cases = [
+            (engine.GenerationFormatError("provider returned non-JSON"), 502, "generation_format"),
+            (engine.GenerationProviderError("provider down"), 502, "generation_provider"),
+            (engine.GenerationUnavailableError("unavailable reason"), 503, "generation_unavailable"),
+            (common.BlockerError("search blocked"), 503, "blocked"),
+        ]
+        for error, expected_status, expected_kind in cases:
+            with self.subTest(kind=expected_kind):
+                harness = WebHarness(chat=FakeChat(error=error))
+                try:
+                    status, _, raw = harness.post_json(
+                        {"question": "q", "top_k": 5}, path="/api/chat"
+                    )
+                    self.assertEqual(status, expected_status)
+                    data = json.loads(raw)
+                    self.assertEqual(data["kind"], expected_kind)
+                    self.assertFalse(data["ok"])
+                finally:
+                    harness.close()
+
+        harness = WebHarness()
+        try:
+            status, _, raw = harness.post_json(
+                {"question": "q", "top_k": 5, "history": [{"role": "user", "content": "hi"}]},
+                path="/api/chat",
+            )
+            self.assertEqual(status, 200)
+            data = json.loads(raw)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["citations"][0]["quote"], "4.1. Подготовительный этап.")
+            self.assertEqual(harness.chat.calls[0]["history"][0]["content"], "hi")
+        finally:
+            harness.close()
 
 
 class ConfigurationTests(unittest.TestCase):

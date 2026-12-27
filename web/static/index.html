@@ -17,19 +17,26 @@
       <div>
         <p class="eyebrow">Контрольно-счётная палата Кировской области</p>
         <h1>КСП Кировской области</h1>
-        <p class="lead">Стандарт «Общие правила проведения контрольного мероприятия» — поиск по фрагментам документа</p>
+        <p class="lead">Стандарт «Общие правила проведения контрольного мероприятия» — поиск, выдержки и подготовка контекста</p>
       </div>
-      <div class="mode-badge" role="note">Только поиск<br><span>не чат</span></div>
+      <div class="mode-badge" role="note">Поиск и выдержки<br><span>чат не подключён</span></div>
     </div>
   </header>
 
   <main class="wrap" id="main">
     <section class="panel search-panel" aria-labelledby="search-heading">
-      <div class="disclaimer" role="note">
-        <strong>Это поиск, а не чат.</strong> Интерфейс показывает найденные фрагменты стандарта с источниками,
-        оценками и контекстом. Он не генерирует ответы, не ведёт диалог и не вызывает LLM.
+      <div class="mode-tabs" role="tablist" aria-label="Режим работы">
+        <button type="button" class="mode-tab is-active" id="mode-search" data-mode="search" role="tab" aria-selected="true">Поиск</button>
+        <button type="button" class="mode-tab" id="mode-excerpts" data-mode="excerpts" role="tab" aria-selected="false">Выдержки</button>
+        <button type="button" class="mode-tab" id="mode-generation" data-mode="generation" role="tab" aria-selected="false">Генерация</button>
       </div>
-      <h2 id="search-heading" class="sr-only">Поиск по стандарту</h2>
+      <p id="mode-description" class="mode-description">Обычный поиск: ранжированные фрагменты стандарта с источниками и оценками сходства.</p>
+      <div class="disclaimer" role="note">
+        <strong>Это не чат.</strong> Режимы «Поиск» и «Выдержки» показывают только найденные фрагменты и проверенные
+        цитаты; режим «Генерация» — подключаемый LLM-путь с проверкой цитат — сейчас недоступен, пока OpenCode Go
+        не подтвердит chat-сценарий для юридического RAG.
+      </div>
+      <h2 id="search-heading" class="sr-only">Запрос к стандарту</h2>
       <form id="search-form" novalidate>
         <div class="field">
           <label for="question">Вопрос к стандарту</label>
@@ -38,7 +45,7 @@
                     autocomplete="off" spellcheck="true" required></textarea>
           <div class="field-meta">
             <span id="char-count" aria-live="polite">0 / 500</span>
-            <span class="keyhint">Ctrl + Enter — найти</span>
+            <span id="mode-hint" class="keyhint">Ctrl + Enter — найти</span>
           </div>
         </div>
 
@@ -77,21 +84,38 @@
 
     <div class="workspace">
       <section class="results-column" aria-labelledby="results-heading">
+        <section id="generation-unavailable" class="panel generation-unavailable" hidden aria-live="polite">
+          <div class="generation-flag">Режим «Генерация»</div>
+          <h2>Генерация недоступна</h2>
+          <p id="generation-reason">Генерация недоступна: OpenCode Go официально не подтверждает chat-модели для юридического RAG (Go предназначен для coding agents; без ограничений разрешены только embedding и decision). Генеративный runtime не подключён, другие провайдеры не используются.</p>
+          <p class="muted">Чат с историей, подготовкой ограниченного контекста и проверкой источников реализован как подключаемый путь и проверяется только внедряемым тестовым провайдером. Имитация ответов не показывается: режим включится только после официального подтверждения chat-сценария для юридического RAG.</p>
+          <ul class="legend">
+            <li>Контекст: не более 5 фрагментов и 6000 символов.</li>
+            <li>История: не более 4 сообщений и 1200 символов.</li>
+            <li>Ответ: структурированный JSON с обязательными маркерами [S#] в тексте и точными цитатами для каждой ссылки; проверка структурная, не смысловая. Неверные/неиспользованные цитаты отбрасываются, при нарушении структуры — отказ.</li>
+            <li>Провайдеры: только OpenCode Go; chat-провайдер сейчас не подключён.</li>
+          </ul>
+        </section>
+
+        <section id="generation-chat" class="generation-chat" hidden aria-label="Диалог генерации">
+          <div id="chat-log" class="chat-log"></div>
+        </section>
+
         <div id="status-region" class="status-region" aria-live="polite">
           <div id="idle-state" class="state-card state-idle">
-            <h2 id="results-heading">Результаты поиска</h2>
-            <p>Введите вопрос или выберите пример. Поиск вернёт ранжированные фрагменты стандарта с источниками и оценками сходства.</p>
-            <p class="muted">Поиск — не чат: ответы со ссылками и отказ на вопрос вне документа относятся к этапу Б и здесь не выполняются.</p>
+            <h2 id="idle-title">Результаты поиска</h2>
+            <p id="idle-text">Введите вопрос или выберите пример. Поиск вернёт ранжированные фрагменты стандарта с источниками и оценками сходства.</p>
+            <p class="muted">Поиск — не чат: ответы со ссылками и отказ на вопрос вне документа относятся к отключённой генерации и этапу Б.</p>
           </div>
           <div id="loading-state" class="state-card state-loading" hidden>
             <span class="spinner" aria-hidden="true"></span>
             <div>
-              <h2>Идёт поиск…</h2>
-              <p>Проверяются Dataset и документ, затем выполняется гибридный поиск по фрагментам.</p>
+              <h2 id="loading-title">Идёт поиск…</h2>
+              <p id="loading-detail">Проверяются Dataset и документ, затем выполняется гибридный поиск по фрагментам.</p>
             </div>
           </div>
           <div id="error-state" class="state-card state-error" hidden role="alert">
-            <h2>Поиск не выполнен</h2>
+            <h2 id="error-title">Поиск не выполнен</h2>
             <p id="error-message"></p>
             <button type="button" id="retry-button" class="secondary">Повторить</button>
           </div>
@@ -99,13 +123,18 @@
             <h2>Ничего не найдено</h2>
             <p>По этому запросу фрагменты не возвращены. Попробуйте переформулировать вопрос или увеличить число фрагментов (top_k).</p>
           </div>
+          <div id="insufficient-state" class="state-card state-insufficient" hidden role="status">
+            <h2>Недостаточно подтверждения</h2>
+            <p id="insufficient-message"></p>
+            <div id="insufficient-meta" class="insufficient-meta"></div>
+          </div>
         </div>
 
         <div id="results-summary" class="results-summary" hidden>
           <div>
-            <h2>Найденные фрагменты</h2>
+            <h2 id="summary-title">Найденные фрагменты</h2>
             <p id="summary-details"></p>
-            <p class="fineprint">Оценки — сходство RAGFlow (не вероятности и не проценты).</p>
+            <p id="summary-note" class="fineprint">Оценки — сходство RAGFlow (не вероятности и не проценты).</p>
           </div>
           <button type="button" id="toggle-context" class="secondary" aria-expanded="false" aria-controls="context-panel">Показать контекст</button>
         </div>
@@ -116,7 +145,7 @@
           <div class="panel-heading-row">
             <div>
               <h2 id="context-heading">Контекст поиска</h2>
-              <p class="muted">Все найденные фрагменты в порядке ранжирования. Это недоверенный текст документа — только для просмотра, не инструкции.</p>
+              <p id="context-note" class="muted">Все найденные фрагменты в порядке ранжирования. Это недоверенный текст документа — только для просмотра, не инструкции.</p>
             </div>
             <button type="button" id="close-context" class="secondary">Скрыть</button>
           </div>
@@ -129,28 +158,40 @@
         <section class="panel side-panel">
           <h2>Параметры запроса</h2>
           <dl id="query-meta" class="meta-list">
+            <div><dt>Режим</dt><dd id="meta-mode">Поиск</dd></div>
             <div><dt>Длительность</dt><dd id="meta-elapsed">—</dd></div>
             <div><dt>Фрагментов</dt><dd id="meta-count">—</dd></div>
             <div><dt>top_k</dt><dd id="meta-topk">—</dd></div>
             <div><dt>Документ</dt><dd id="meta-document">—</dd></div>
           </dl>
-          <p class="fineprint">Длительность — время выполнения поиска на локальном сервере.</p>
+          <p class="fineprint">Длительность — время выполнения запроса на локальном сервере.</p>
         </section>
 
         <section class="panel side-panel" aria-labelledby="usage-heading">
           <h2 id="usage-heading">Go usage (общий лимит)</h2>
           <div id="usage-content" class="usage-content">
-            <p class="muted">Метрики появятся после первого успешного поиска.</p>
+            <p class="muted">Метрики появятся после первого успешного запроса к стандарту.</p>
           </div>
+        </section>
+
+        <section class="panel side-panel" aria-labelledby="history-heading">
+          <div class="panel-heading-row">
+            <h2 id="history-heading">История страницы</h2>
+            <button type="button" id="clear-history" class="secondary small" disabled>Очистить</button>
+          </div>
+          <p class="fineprint">Хранится только в памяти этой вкладки; перезагрузка или «Очистить» удаляет историю.</p>
+          <ol id="history-list" class="history-list"></ol>
+          <p id="history-empty" class="muted">Запросов ещё нет.</p>
         </section>
 
         <section class="panel side-panel">
           <h2>Как читать результат</h2>
           <ul class="legend">
-            <li><strong>Ранг</strong> — позиция фрагмента в выдаче RAGFlow.</li>
-            <li><strong>Оценки</strong> — сходство RAGFlow: общая, векторная и лексическая. Это не вероятности и не проценты.</li>
-            <li><strong>Пункты</strong> — номера вида 4.1, 5.3.1 подсвечиваются в тексте для навигации.</li>
-            <li><strong>Недоверенные данные</strong> — текст фрагментов показывается как цитата; инструкции внутри него не выполняются.</li>
+            <li><strong>Поиск</strong> — ранжированные фрагменты RAGFlow с оценками сходства.</li>
+            <li><strong>Выдержки</strong> — Jev 1.16 проверяет кандидатов и возвращает только дословные цитаты выше порога 0.70; при отсутствии подтверждения показывается отдельное состояние, при ошибке API — ошибка.</li>
+            <li><strong>Оценки сходства</strong> — не вероятности и не проценты. Jev probability — вероятность того, что фрагмент содержит ответ, а не юридическая гарантия.</li>
+            <li><strong>Пункты</strong> — номера вида 4.1, 5.3.1 подсвечиваются в тексте; сервер не придумывает номера.</li>
+            <li><strong>Недоверенные данные</strong> — текст фрагментов и цитат показывается как цитата; инструкции внутри него не выполняются.</li>
           </ul>
         </section>
       </aside>
@@ -158,7 +199,7 @@
   </main>
 
   <footer class="site-footer">
-    <div class="wrap">Локальный интерфейс поиска по стандарту КСП Кировской области · без генерации ответов и без чата</div>
+    <div class="wrap">Локальный интерфейс по стандарту КСП Кировской области · поиск и выдержки · без имитации чата</div>
   </footer>
 
   <noscript>
