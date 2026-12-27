@@ -6,7 +6,7 @@
 
 Цель практикума — пройти путь от конкретного нормативного документа до проверенных ответов со ссылками на его пункты и убедиться, что на вопрос вне документа система отвечает отказом, а не выдумкой.
 
-> **Статус на 27.12.2026:** RAGFlow v1.1.0 установлен и запущен в изолированном проекте `ragflow-practice` (Docker Compose, CPU, только `127.0.0.1`, вне git: `D:\RAGFlow`); healthz и веб-UI отвечают HTTP 200. Модели не подключены, документ в RAGFlow не импортирован, платные вызовы и создание ключей не делались. Среда проверена ([docs/PLAN.md](docs/PLAN.md)); официальный стандарт КСП Кировской области скачан в `data/ksp-kirov/` (каталог исключён из git; прямой доступ к ksp43.ru из этой сети заблокирован, файл получен из архивной копии официального URL — см. `data/ksp-kirov/PROVENANCE.md`); составлены контрольные вопросы ([evaluation/questions.md](evaluation/questions.md)); архитектура обновлена под CPU-сервер без Ollama/GPU: embedding и decision через OpenCode Go, генерация через Go не подтверждена ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)); учебный маршрут — [docs/LEARNING.md](docs/LEARNING.md). Перенос Docker data на `D:\DockerData` выполнен и проверен: WSL и VHDX на D:, инвентарь совпал с baseline (5 контейнеров, 8 образов, 2 тома), резервная копия сохранена. `OPENCODE_API_KEY` отсутствует в окружении и проектном `.env`, поэтому реальные лимиты Go и тесты Qwen3 Embedding/Jev не проверялись. В репозитории: этот README, `AGENTS.md`, `.gitignore`, `.opencode/`, `docs/` и `evaluation/`; документ и данные — в `data/` (вне git).
+> **Статус на 27.12.2026 (обновлён после выполнения скриптов):** RAGFlow v1.1.0 установлен и запущен в изолированном проекте `ragflow-practice` (Docker Compose, CPU, только `127.0.0.1`, вне git: `D:\RAGFlow`); healthz и веб-UI отвечают HTTP 200. В RAGFlow настроены default-модели: `qwen3-embedding-8b` (embedding, Go) и `jev-1.16` (decision, Go); `llm_id` (chat) не задан. Dataset «КСП Кировской области» создан как приватный (`laws`, Russian), PDF загружен и разобран (244 чанка, 61 144 токена), retrieval по контрольным вопросам проверен; chat-вызовы не выполнялись, генерация не подтверждена. Подробности и команды — в разделе [«Автоматизация RAGFlow через API»](#автоматизация-ragflow-через-api-статус-на-27122026). Среда проверена ([docs/PLAN.md](docs/PLAN.md)); официальный стандарт КСП Кировской области скачан в `data/ksp-kirov/` (каталог исключён из git; прямой доступ к ksp43.ru из этой сети заблокирован, файл получен из архивной копии официального URL — см. `data/ksp-kirov/PROVENANCE.md`); составлены контрольные вопросы ([evaluation/questions.md](evaluation/questions.md)); архитектура обновлена под CPU-сервер без Ollama/GPU: embedding и decision через OpenCode Go, генерация через Go не подтверждена ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)); учебный маршрут — [docs/LEARNING.md](docs/LEARNING.md). Перенос Docker data на `D:\DockerData` выполнен и проверен: WSL и VHDX на D:, инвентарь совпал с baseline (5 контейнеров, 8 образов, 2 тома), резервная копия сохранена. `RAGFLOW_API_KEY`, `RAGFLOW_BASE_URL` и `OPENCODE_API_KEY` находятся в локальном `.env` (в git не входит); Go usage проверен, Qwen3 Embedding использован при индексировании и retrieval, Jev проверен как доступная default decision-модель без вызова. В репозитории: этот README, `AGENTS.md`, `.gitignore`, `.opencode/`, `scripts/`, `tests/`, `docs/` и `evaluation/`; документ и данные — в `data/` (вне git).
 
 ### Материалы подготовки
 
@@ -14,6 +14,43 @@
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — архитектура для CPU-сервера без Ollama/GPU: разделение поиска, decision и чата, Go embedding/decision, генерация не подтверждена.
 - [docs/LEARNING.md](docs/LEARNING.md) — учебный маршрут и вопросы для самопроверки.
 - [evaluation/questions.md](evaluation/questions.md) — 9 контрольных вопросов по стандарту и отрицательный вопрос про зарплату инспектора (с ключами ответов и опорой на пункты).
+
+## Автоматизация RAGFlow через API (статус на 27.12.2026)
+
+Реализованы компактные stdlib-скрипты (Python 3.10+; проверено на Python 3.14.5) и автономные тесты. Секреты читаются из локального `.env` (или окружения), в вывод не попадают; запросы к RAGFlow идут только на loopback IP без редиректов и прокси, `OPENCODE_API_KEY` отправляется только на официальный `https://opencode.ai/inference/go/v1/usage`. Chat-модели, Jev, DeepSeek и платные fallback не вызывались.
+
+### Файлы
+
+- `scripts/ragflow_common.py` — общий модуль: загрузка `.env`, запрет не-loopback и редиректов, редактирование секретов, RAGFlow HTTP-клиент, проверка Go usage, проверка parser_config, идемпотентные помощники.
+- `scripts/check_models.py` — healthz, `GET /api/v1/models/default` (с fallback на `/models` и `/users/me/models`), доступность/назначение `qwen3-embedding-8b` и `jev-1.16`, безопасные base_url провайдеров, Go usage.
+- `scripts/create_dataset.py` — создаёт приватный Dataset «КСП Кировской области» (`parse_type=1`, `parser_id=laws`, `language=Russian`, `permission=me`) с Qwen3 Embedding; при наличии совместимого Dataset переиспользует его, несовместимый/дубликат — блокер.
+- `scripts/upload_document.py` — сверяет локальный PDF с SHA-256 из `evaluation/questions.md`, загружает только `data/ksp-kirov/Standart_provedeniya_kontrolnogo_meropriyatiya.pdf`; повторный запуск не создаёт дубликат.
+- `scripts/parse_document.py` — проверяет лимиты Go usage до индексации, безопасный parser_config (Extractor/VLM выключены) и запускает `POST /api/v1/datasets/{id}/chunks`; ждёт терминальный статус, повторный запуск не переиндексирует завершённый документ.
+- `scripts/retrieval_test.py` — retrieval через `POST /api/v1/retrieval` с `keyword=false`, пустыми `cross_languages`, без rerank и LLM-опций; сверяет пункты в top-10 по контрольным вопросам.
+- `tests/test_rag_scripts.py` — автономные тесты (без сети): ошибки API и редактирование секретов, loopback/redirect/allowlist, идемпотентность создания/загрузки/парсинга, запрет LLM-опций.
+
+### Команды (из корня `D:\RAG`)
+
+```powershell
+python scripts/check_models.py
+python scripts/create_dataset.py
+python scripts/upload_document.py
+python scripts/parse_document.py --timeout 900 --poll-interval 5
+python scripts/retrieval_test.py --top-k 10
+python -m unittest discover -s tests -v
+python -m unittest discover -s tests -p "test_rag_scripts.py" -v
+git diff --check
+```
+
+### Выполнено и результаты
+
+- **Модели и здоровье:** `check_models.py` — `ok: true`; healthz: `db/redis/doc_engine/storage/message_queue = ok`. Default-модели: `qwen3-embedding-8b` (`embedding`, provider `OpenAI-API-Compatible`, instance `pencode-go-embedding`, base_url `https://opencode.ai/inference/go/openai/v1`) и `jev-1.16` (`decision`, provider `SystemOne`, instance `pencode-go-decision`, base_url `https://opencode.ai/inference/go/systemone/v1`). `llm_id` пуст. В `/api/v1/models` также видна дополнительная запись `jev-1.16` с типом `chat` (`OpenAI-API-Compatible`); она не выбиралась и не вызывалась, default decision — `SystemOne/jev-1.16`.
+- **Go usage:** до индексации — `rolling 3%`, `weekly 6%`, `monthly 4%` (все `ok`); после индексации и retrieval — `rolling 4%`, `weekly 6%`, `monthly 4%` (все `ok`). Точный расход в долларах endpoint usage не возвращает; по тарифу Qwen3 Embedding $0.01/1M токенов и 61 144 токенам документа ориентир — менее $0.001 (оценка, не биллинг). Платного fallback не было.
+- **Dataset:** `create_dataset.py` создал приватный Dataset `КСП Кировской области` (`id 0481a877390d4bc3946c1d103eb7d4d5`, `parser_id=laws`, `language=Russian`, `permission=me`, embedding `qwen3-embedding-8b@pencode-go-embedding@OpenAI-API-Compatible`). Повторный запуск: `created: false`. Parser config содержит `Extractor:AutoExtractDefault` с выключенными keywords/questions/tags/summary/metadata, `Parser:HipSignsRhyme` с `enable_vision_enhancement=false`, `vlm.llm_id=""`; LLM-опции не включались.
+- **Документ:** `upload_document.py` сверил SHA-256 `39eb4a2cd06dda32b529e33822a6357a4c950c65bb471aaac057c72426b02c9d` (693 512 байт) и загрузил PDF (`document_id b76011964b024413adc6e51f80b1d628`); повторный запуск: `uploaded: false`.
+- **Парсинг:** документ обработан за 374.97 с: `ingestion_status=COMPLETED`, 244 чанка, 61 144 токена. Первый запуск `parse_document.py` запустил разбор, но скрипт не распознал статус Go API `COMPLETED` и дождался таймаута 900 с; после исправления маппинга статусов (и добавления регрессионного теста) повторный запуск вернул `skipped_start: true` и не запускал разбор повторно. Дубликатов и повторной индексации нет.
+- **Retrieval (top-10, гибридный поиск без rerank):** все 9 фактовых вопросов попали в цель: Q01 п.4.1–4.2 — место 1; Q02 п.5.3.1 — 1; Q03 п.5.4.1 — 1; Q04 п.6.2.2 — 1; Q05 п.6.7.2/7.1 — 1; Q06 п.6.6.1 — 1; Q07 «30 рабочих дней» — 1; Q08 п.7.2.6 — 2; Q09 п.7.3.1 — 1. Q10 (негативный, зарплата инспектора) целевого пункта не имеет, что ожидаемо; ответ чата и отказ не проверялись, так как chat-LLM не настроена.
+- **Ограничения:** `llm_id` пуст, слой чата/шаг 8 не проверялись; Jev — decision, не генератор; DeepSeek Flash через Go не вызывался; лимиты Go общие с coding-агентом; `qwen3-embedding-8b` передаётся в Go при индексировании и retrieval (пользователь согласовал); `.env` и секреты не коммитились и не выводились.
 
 ## План практикума RAGFlow
 
@@ -27,7 +64,7 @@
 8. **Проверить ответы со ссылками на пункты.** Задать контрольные вопросы в чате: ответы должны опираться на документ, а ссылки — вести на конкретные пункты; каждый ответ сверить с текстом стандарта. Отдельно задать **вопрос без ответа** в документе: система должна сообщить, что данных недостаточно, и не придумывать пункты и цитаты.
 9. **Зафиксировать итог.** Записать выбранные запуск, модели и настройки разбиения, вопросы и фактические ответы со ссылками, выводы и что осталось улучшить.
 
-**Статус шагов:** 1–3 выполнены; 4 — выбраны Docker Compose и CPU-контур ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)): Go embedding `qwen3-embedding-8b` и decision Jev (не проверены — нет `OPENCODE_API_KEY`), генерация через Go не подтверждена, rerank не выбран; перенос Docker data на `D:\DockerData` выполнен и проверен; RAGFlow v1.1.0 установлен и запущен (healthz/UI HTTP 200); 5–9 не начаты (нужны ключ Go, подтверждённый слой чата и импорт документа).
+**Статус шагов:** 1–3 выполнены; 4 — выбраны Docker Compose и CPU-контур ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)): Go embedding `qwen3-embedding-8b` (проверен при индексировании и retrieval) и decision Jev 1.16 (проверен как default, без вызова), генерация через Go не подтверждена, rerank не выбран; перенос Docker data на `D:\DockerData` выполнен и проверен; RAGFlow v1.1.0 установлен и запущен (healthz/UI HTTP 200); 5–7 выполнены: приватный Dataset создан, PDF загружен (SHA-256 сверен) и разобран (244 чанка), retrieval проверен по 9 фактовым вопросам и негативному Q10; 8–9 не начаты — нужен подтверждённый слой генерации (chat-LLM), см. раздел [«Автоматизация RAGFlow через API»](#автоматизация-ragflow-через-api-статус-на-27122026).
 
 ### Критерии готовности
 
