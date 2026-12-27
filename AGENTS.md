@@ -1,8 +1,10 @@
 # Repository Guidelines
 
+At the start of a new session, read [`docs/HANDOFF.md`](docs/HANDOFF.md) first: it records the current stage, verified checks, next steps and safety boundaries.
+
 ## Project Structure
 
-This workspace is empty at the time of writing. As you add code, put related modules together and document the actual source, test, and asset paths in the README. Keep fixtures near the tests that use them. Use paths relative to the repository root in examples so contributors can run them from their own checkout.
+This repository contains the RAGFlow KSP stand (Windows daily workflow, Linux bootstrap/UI, OpenCode V2 adapter/diagnostics and documentation). Put related modules together and document the actual source, test, and asset paths in the README. Keep fixtures near the tests that use them. Use paths relative to the repository root in examples so contributors can run them from their own checkout.
 
 ## Build, Test, and Development
 
