@@ -1,0 +1,35 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+
+  // New sessions in this project start with the architect agent.
+  "default_agent": "architect",
+
+  // Root default does not keep a #variant, so low effort is also set on the model below.
+  "model": "openai/gpt-6.3-astra",
+
+  "providers": {
+    "openai": {
+      "models": {
+        "gpt-6.3-astra": {
+          "settings": {
+            "reasoningEffort": "low"
+          }
+        }
+      }
+    }
+  },
+
+  // Inside D:\RAG only OpenAI (ChatGPT sign-in) and OpenCode Go are available.
+  "policies": [
+    { "action": "provider.use", "resource": "*", "effect": "deny" },
+    { "action": "provider.use", "resource": "openai", "effect": "allow" },
+    { "action": "provider.use", "resource": "opencode-go", "effect": "allow" }
+  ],
+
+  // Service agents use the cheap OpenCode Go model instead of ChatGPT quota.
+  "agents": {
+    "title": { "model": "opencode-go/deepseek-v4.1-flash#low" },
+    "summary": { "model": "opencode-go/deepseek-v4.1-flash#low" },
+    "compaction": { "model": "opencode-go/deepseek-v4.1-flash#high" }
+  }
+}
