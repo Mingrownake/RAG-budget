@@ -1,0 +1,8 @@
+{
+  "name": "ragflow-practice-opencode-client-bridge",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@opencode/client": "2.6.7"
+  }
+}

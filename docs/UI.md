@@ -147,7 +147,7 @@ node --check web/static/app.js
 - `tests/test_opencode_v2_provider.py` — подготовительный адаптер OpenCode V2 на mock transport: точные запросы/ответы по OpenAPI, изоляция разовой сессии, модель, запрет инструментов, санитизация ошибок, таймауты/очистка, полный путь `chat_answer` до цитат и недоступность в UI.
 - `tests/test_opencode_v2_http.py` — настоящий stdlib loopback HTTP transport на временном локальном сервере `127.0.0.1`/`::1`: фиксированный origin/порт, allowlist методов/маршрутов/заголовков, без redirect/proxy/логов, лимиты и таймауты; путь `chat_answer` до структурных русских цитат, изоляция двух запросов, ошибки/очистка/таймаут/редирект, недоступность генератора (IPv6-connect пропускается, если среда его запрещает).
 
-Проверено 27.12.2026: `tests.test_answer_engine` — 33 теста, OK; `tests.test_web_ui` — 18 тестов, OK; `tests.test_opencode_v2_provider` — 20 тестов, OK; `tests.test_opencode_v2_http` — 15 тестов, OK (skipped=1: IPv6 connect в этой среде); полная suite — 144 теста, OK (2 skipped: live MCP и IPv6 connect); `node --check` — OK.
+Проверено 27.12.2026: `tests.test_answer_engine` — 33 теста, OK; `tests.test_web_ui` — 18 тестов, OK; `tests.test_opencode_v2_provider` — 20 тестов, OK; `tests.test_opencode_v2_http` — 15 тестов, OK (skipped=1: IPv6 connect в этой среде); `tests.test_opencode_v2_diagnose` — 12 тестов, OK; полная suite — 156 тестов, OK (2 skipped: live MCP и IPv6 connect); `node --check` — OK.
 
 ## Live HTTP smoke (27.12.2026)
 

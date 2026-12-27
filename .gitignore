@@ -12,3 +12,6 @@ data/
 # Локальные логи
 *.log
 logs/
+
+# Локально установленные Node-зависимости (версии закреплены в package-lock.json)
+node_modules/
